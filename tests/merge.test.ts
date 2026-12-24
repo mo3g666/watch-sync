@@ -5,7 +5,7 @@ import { MirrorStore } from '../src/mirror';
 import { Outbox } from '../src/outbox';
 import { lampaStore } from '../src/storage';
 import { isTimelineSuppressed } from '../src/timelineGuard';
-import type { RecordData } from '../src/types';
+import type { MirrorRecord, RecordData } from '../src/types';
 import { createHost } from './helpers/host';
 
 function rec(key: string, updatedAt: number, time = 101): RecordData {
@@ -88,6 +88,34 @@ describe('mergeCloudRecords', () => {
     expect(deps.mirror.get('film')).toEqual(local);
     expect(deps.outbox.get(deps.profileId, 'film')).toEqual(draft);
     expect(calls).toEqual([]);
+  });
+
+  it('keeps a freshly started local episode over a newer completed cloud record', () => {
+    const { deps, calls } = setup();
+    const local: MirrorRecord = {
+      ...rec('series', 100, 0), season: 2, episode: 5, hash: 'h2',
+      duration: 0, percent: 0, completed: false, started: true, pending: true,
+    };
+    deps.mirror.put(local);
+    const cloud = { ...rec('series', 999, 1000), season: 2, episode: 4, hash: 'h1', completed: true, percent: 100 };
+
+    expect(mergeCloudRecords([cloud], deps)).toEqual({ appliedKeys: [] });
+    expect(deps.mirror.get('series')).toEqual(local);
+    expect(calls).toEqual([]);
+  });
+
+  it('accepts a newer non-completed cloud episode over a started placeholder', () => {
+    const { deps, calls } = setup();
+    const local: MirrorRecord = {
+      ...rec('series', 100, 0), season: 2, episode: 5, hash: 'h2',
+      duration: 0, percent: 0, completed: false, started: true, pending: true,
+    };
+    deps.mirror.put(local);
+    const cloud = { ...rec('series', 200, 120), season: 2, episode: 6, hash: 'h3' };
+
+    expect(mergeCloudRecords([cloud], deps)).toEqual({ appliedKeys: ['series'] });
+    expect(deps.mirror.get('series')).toEqual({ ...cloud, pending: false });
+    expect(calls).toHaveLength(1);
   });
 
   it('does not let another profile’s pending entry block a cloud record', () => {

@@ -172,6 +172,29 @@ describe('SyncEngine', () => {
     expect(onChange).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps a started episode placeholder when an older completed draft finishes uploading', () => {
+    const { engine, profiles, outbox, mirrorFor } = setup();
+    profiles.load(vi.fn());
+    const completed = {
+      ...record('series'), completed: true, time: 300, percent: 100,
+      season: 2, episode: 4, hash: 'old-hash',
+    };
+    const { updatedAt, ...draft } = completed;
+    outbox.put('main', 'series', draft);
+    const placeholder = {
+      ...completed, completed: false, started: true, season: 2, episode: 5,
+      hash: 'new-hash', time: 0, duration: 0, percent: 0, updatedAt: 100, pending: true,
+    };
+    mirrorFor('main').put(placeholder);
+    const done = vi.fn();
+
+    engine.flushOutbox(done);
+
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(outbox.get('main', 'series')).toBeNull();
+    expect(mirrorFor('main').get('series')).toEqual(placeholder);
+  });
+
   it.each(['flush', 'pull'])('bounds the mirror after a %s adds new history', (path) => {
     const { engine, adapter, profiles, outbox, mirrorFor } = setup();
     profiles.load(vi.fn());

@@ -32,6 +32,7 @@ export function mergeCloudRecords(records: RecordData[], deps: MergeDeps): { app
     if (!isValidRecord(record)) continue;
     if (deps.outbox.get(deps.profileId, record.key)) continue;
     const existing = deps.mirror.get(record.key);
+    if (existing && existing.started === true && record.completed) continue;
     if (existing && Number(existing.updatedAt) >= Number(record.updatedAt)) continue;
 
     const duration = record.duration;

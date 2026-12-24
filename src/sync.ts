@@ -214,8 +214,10 @@ export class SyncEngine {
               deps.outbox.remove(entry.profileId, entry.key);
               try {
                 const mirror = deps.mirrorFor(entry.profileId);
-                mirror.put({ ...saved, pending: false });
-                mirror.prune(LIMITS.MIRROR_LIMIT);
+                if (!mirror.get(entry.key) || mirror.get(entry.key)?.started !== true) {
+                  mirror.put({ ...saved, pending: false });
+                  mirror.prune(LIMITS.MIRROR_LIMIT);
+                }
               } catch {
                 log('Warning: mirror write failed after saving progress');
               }
