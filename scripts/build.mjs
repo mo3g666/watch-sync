@@ -22,6 +22,7 @@ await build({
   platform: 'browser',
   target: 'es5',
   minify: true,
+  footer: { js: '/*! Watch Sync for Lampa | Copyright (C) 2026 Nikita Kudiyarov | GPL-3.0-only */' },
   outfile: 'dist/watch-sync.js',
   logLevel: 'info',
 });

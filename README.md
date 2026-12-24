@@ -102,4 +102,6 @@ In Lampa select PocketBase, enter the root HTTPS proxy address and the key. Do n
 
 ## License
 
+Copyright (C) 2026 Nikita Kudiyarov ([@mo3g666](https://github.com/mo3g666)).
+
 Licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).

@@ -102,4 +102,6 @@ CREATE UNIQUE INDEX idx_sync_history_profile_content ON sync_history (profile, c
 
 ## Лицензия
 
+Copyright (C) 2026 Никита Кудияров ([@mo3g666](https://github.com/mo3g666)).
+
 Распространяется по лицензии GNU General Public License v3.0. См. [LICENSE](LICENSE).
