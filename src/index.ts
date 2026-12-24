@@ -133,6 +133,7 @@ function boot(): void {
     onQueued: (profileId, key) => {
       if (currentAdapter && isEnabled(currentCfg)) sync.queueFlush(profileId, key);
     },
+    onChanged: () => { row.forceUpdate(); },
     onPlayerDestroyed: () => sync.refresh(true),
   });
   const row = new ContinueRow({

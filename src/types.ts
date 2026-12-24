@@ -53,7 +53,7 @@ export interface RecordData {
 }
 
 export type RecordDraft = Omit<RecordData, 'updatedAt'>;
-export type MirrorRecord = RecordData & { pending?: boolean };
+export type MirrorRecord = RecordData & { pending?: boolean; started?: boolean };
 
 export interface BackendState {
   profiles: Profile[];

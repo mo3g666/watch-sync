@@ -1,6 +1,6 @@
 import { LIMITS } from './config';
 import { log } from './log';
-import { describePlay, buildRecordDraft, validTitle } from './metadata';
+import { describePlay, buildRecordDraft, itemKey, validTitle } from './metadata';
 import type { PlayMeta } from './metadata';
 import { MirrorStore } from './mirror';
 import { Outbox } from './outbox';
@@ -14,6 +14,7 @@ export interface CaptureDeps {
   getDeviceId: () => string;
   getConfig: () => PluginConfig;
   onQueued?: (profileId: string, key: string) => void;
+  onChanged?: () => void;
   onPlayerDestroyed?: () => void;
 }
 
@@ -68,6 +69,47 @@ export class Capture {
     if (!isValidMeta(meta)) return;
     this.currentMeta = meta;
     if (meta.hash) this.hashMeta[meta.hash] = meta;
+    this.markCompletedSeriesStarted(meta);
+  }
+
+  private markCompletedSeriesStarted(meta: PlayMeta): void {
+    const profileId = this.deps.getActiveProfileId();
+    if (typeof profileId !== 'string' || profileId.length === 0) return;
+    const key = itemKey({ source: meta.source, id: meta.id });
+    if (!key) return;
+    try {
+      const mirror = this.deps.mirrorFor(profileId);
+      const existing = mirror.get(key);
+      if (!existing || !existing.completed) return;
+      const season = meta.season > 0 ? meta.season : existing.season;
+      const episode = meta.episode > 0 ? meta.episode : existing.episode;
+      if (!(season > 0 || episode > 0)) return;
+      const placeholder: MirrorRecord = {
+        key,
+        id: meta.id,
+        title: meta.title,
+        img: meta.img || existing.img,
+        source: meta.source || existing.source,
+        season,
+        episode,
+        time: 0,
+        duration: 0,
+        percent: 0,
+        completed: false,
+        started: true,
+        hash: meta.hash || existing.hash,
+        component: meta.component || existing.component,
+        card: meta.card || existing.card,
+        updatedAt: Date.now(),
+        device: this.deps.getDeviceId(),
+        pending: true,
+      };
+      mirror.put(placeholder);
+      mirror.prune(LIMITS.MIRROR_LIMIT);
+      if (this.deps.onChanged) this.deps.onChanged();
+    } catch (error) {
+      log('Warning: failed to reset completed record on next episode start');
+    }
   }
 
   handlePlayerDestroy(): void {

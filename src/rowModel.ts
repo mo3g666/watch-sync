@@ -7,7 +7,8 @@ export function buildContinueItems(entries: MirrorRecord[]): MirrorRecord[] {
     const time = Number(record.time);
     const duration = Number(record.duration);
     const percent = duration > 0 ? time / duration * 100 : Number(record.percent);
-    return !record.completed && time >= LIMITS.MIN_TIME && percent <= LIMITS.MAX_PERCENT
+    const started = record.started === true;
+    return !record.completed && (started || time >= LIMITS.MIN_TIME) && percent <= LIMITS.MAX_PERCENT
       && !!record.id && validTitle(record.title);
   }).sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt)).slice(0, LIMITS.ROW_LIMIT);
 }

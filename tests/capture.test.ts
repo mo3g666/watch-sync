@@ -14,6 +14,7 @@ let mirror: MirrorStore;
 let capture: Capture;
 let queued: Array<{ profileId: string; key: string }>;
 let destroyed: number;
+let changed: number;
 
 function makeCapture(): Capture {
   return new Capture({
@@ -24,6 +25,9 @@ function makeCapture(): Capture {
     getConfig,
     onQueued: (profileId: string, key: string) => {
       queued.push({ profileId, key });
+    },
+    onChanged: () => {
+      changed += 1;
     },
     onPlayerDestroyed: () => {
       destroyed += 1;
@@ -45,6 +49,7 @@ beforeEach(() => {
   mirror = new MirrorStore(store, 'p1');
   queued = [];
   destroyed = 0;
+  changed = 0;
   capture = makeCapture();
 });
 
@@ -121,6 +126,34 @@ describe('capture', () => {
     expect(record?.completed).toBe(true);
     expect(record?.time).toBe(1000);
     expect(record?.percent).toBe(100);
+  });
+
+  it('keeps a completed series visible when the next episode starts before the 30-second threshold', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
+    expect(mirror.get('tmdb_123')).toMatchObject({ completed: true, episode: 5 });
+
+    const nextPlay = {
+      card: { id: 123, title: 'BB', source: 'tmdb' },
+      season: 1,
+      episode: 6,
+      timeline: { hash: 'h2' },
+    };
+    host.emitPlayer('start', nextPlay);
+
+    expect(mirror.get('tmdb_123')).toMatchObject({
+      completed: false, started: true, season: 1, episode: 6, hash: 'h2',
+      time: 0, duration: 0, percent: 0,
+    });
+    expect(changed).toBe(1);
+
+    host.emitTimelineUpdate('h2', { time: 10, duration: 1000, updated: 2 });
+    expect(mirror.get('tmdb_123')).toMatchObject({ started: true, episode: 6, time: 0 });
+
+    host.emitTimelineUpdate('h2', { time: 100, duration: 1000, updated: 3 });
+    expect(mirror.get('tmdb_123')).toMatchObject({ episode: 6, time: 100, completed: false, pending: true });
+    expect(mirror.get('tmdb_123')?.started).toBeUndefined();
   });
 
   it('skips updates below the minimum watch time', () => {

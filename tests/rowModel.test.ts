@@ -26,6 +26,17 @@ describe('buildContinueItems', () => {
     ])).toEqual([minimum, maximum]);
   });
 
+  it('includes a freshly started episode before it reaches the minimum watch time', () => {
+    const started = rec('started', {
+      season: 2, episode: 6, time: 0, duration: 0, percent: 0,
+      completed: false, started: true, updatedAt: 300,
+    });
+    const zero = rec('zero', { time: 0, duration: 0, percent: 0 });
+    const completed = rec('completed', { completed: true, started: true });
+
+    expect(buildContinueItems([zero, completed, started])).toEqual([started]);
+  });
+
   it('uses the stored progress when duration is unavailable', () => {
     const resumable = rec('stored', { duration: 0, percent: 92 });
     const tooFar = rec('too-far', { duration: 0, percent: 93 });
