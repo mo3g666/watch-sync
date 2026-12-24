@@ -1,46 +1,80 @@
 # Watch Sync for Lampa
 
+[![CI](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml)
+[![Pages](https://github.com/mo3g666/watch-sync/actions/workflows/pages.yml/badge.svg)](https://github.com/mo3g666/watch-sync/actions/workflows/pages.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 English | [Русский](README.ru.md)
 
-Watch Sync synchronizes playback progress across devices through Firebase Realtime Database or PocketBase: timecode, season and episode. Each profile has its own history. The active profile is selected with a button in the Lampa header, and unfinished watches appear in the “Continue watching” row. When the network is temporarily unavailable, queued records stay on the device until the next successful upload.
+**Watch Sync** keeps Lampa playback progress — exact timecode, season and episode — in sync across devices using Firebase Realtime Database or a self-hosted PocketBase server.
 
-## Build and installation
+[Features](#features) • [Installation](#installation) • [Settings](#settings) • [Backends](#backends) • [How it works](#how-it-works) • [Development](#development)
 
-From the project root run:
+## Features
+
+- **Cross-device progress sync** — resume a movie or episode on any device from the same second.
+- **Profiles** — each profile keeps its own watch history. Switch profiles from a button in the Lampa header.
+- **Continue watching** — unfinished movies and series of the active profile appear on the home screen with posters, episode badges and progress bars.
+- **Lampa history sync** — the local `Timeline` and “History” bookmarks are rebuilt from the active profile, so stale records from other profiles do not leak in.
+- **Works offline** — local mirror and a persistent outbox keep changes until the network is back.
+- **Two storage backends** — Firebase Realtime Database (Spark-friendly REST) or self-hosted PocketBase.
+- **Localized UI** — Russian for Russian Lampa, English for all other languages.
+- **Header cleanup** — optionally hide the standard CUB button in the header while keeping the Watch Sync profile button.
+
+## Installation
+
+> [!TIP]
+> The latest build from `main` is published to GitHub Pages and can be used directly in Lampa:
+>
+> `https://mo3g666.github.io/watch-sync/watch-sync.js`
+
+1. Open **Settings → Extensions → Add plugin** in Lampa.
+2. Paste the URL above and confirm.
+3. Restart Lampa and open **Settings → Watch Sync**.
+
+Tested with Lampa 4.56. The bundle is a self-contained ES5 IIFE and uses Lampa’s built-in jQuery.
+
+### Build from source
+
+Requires Node.js 22.12+.
 
 ```sh
 npm ci
 npm run build
 ```
 
-The build produces `dist/watch-sync.js` — a self-contained ES5 bundle for Lampa. The latest build from `main` is published to GitHub Pages at `https://mo3g666.github.io/watch-sync/watch-sync.js`. You can also host the file on your own HTTPS server. On every device open “Settings → Extensions → Add plugin”, paste the file URL and restart Lampa.
+The build produces `dist/watch-sync.js`. Host it over HTTPS and use its URL as the plugin URL. For a full local verification:
 
-For a local check run: `npm run typecheck && npm run build && npm run check:es5 && npm test`.
+```sh
+npm run typecheck && npm run build && npm run check:es5 && npm test
+```
 
-## Settings in Lampa
+## Settings
 
-Open “Settings → Watch Sync”:
+Open **Settings → Watch Sync** in Lampa.
 
-| Field | What to enter |
+| Field | Description |
 | --- | --- |
-| Enable sync | Turn on progress exchange with the database. |
+| Enable sync | Share progress with the configured database. |
 | Backend | Firebase or PocketBase. |
 | Database URL | Root HTTPS address of the RTDB or PocketBase, without `.json`, `/api` or `/_/` suffixes. This is not the plugin file URL. |
-| Secret key | The same value on every device and in the database rules. Use a random string of at least 24 characters; Latin letters and digits work with both backends. |
-| Show “Continue watching” row | Controls visibility of the row on the home screen independently of the connection state. |
+| Secret key | Same value on all devices and in the database rules. Use a random string of at least 24 characters. |
+| Show “Continue watching” row | Controls visibility of the row on the home screen. |
 | Hide CUB button in header | Hides the standard CUB button in the top bar; the Watch Sync button stays visible. Enabled by default. |
-| Debug | Shows background read errors. When enabled, a test read (`ping`) runs without writing test records. A successful check does not guarantee write permission. |
+| Debug | Shows background read errors and runs a test read (`ping`) when enabled. A successful check does not guarantee write permission. |
 
-Settings are applied without restarting. All devices must use the same backend, URL and key. Without HTTPS or with an empty key cloud sync does not start.
+> [!IMPORTANT]
+> All devices must use the same backend, database URL and key. Settings apply without restarting Lampa; synchronization does not start without HTTPS and a non-empty key.
 
-## Language
+> [!NOTE]
+> The plugin interface is localized: Russian when Lampa’s language is Russian, English for all other languages. Profile names and stored records are shown as saved in the database.
 
-The plugin interface is localized: Russian is used when Lampa’s language is Russian, and English is used for all other languages. Profile names and stored records are shown as saved in the database.
+## Backends
 
-## Firebase Realtime Database
+### Firebase Realtime Database
 
-1. In the [Firebase console](https://console.firebase.google.com/) create a **Realtime Database**, not Firestore. Copy the base address, for example `https://example-default-rtdb.europe-west1.firebasedatabase.app`.
-2. Under **Rules** publish the rules below, replacing both occurrences of `YOUR_SECRET_KEY` with your key. If you add the `lampa_sync` branch to an existing shared database, make sure its ancestors do not grant broader read or write access.
+1. In the [Firebase console](https://console.firebase.google.com/) create a **Realtime Database**, not Firestore, and copy its root URL, for example `https://example-default-rtdb.europe-west1.firebasedatabase.app`.
+2. Under **Rules**, publish the rules below and replace both occurrences of `YOUR_SECRET_KEY` with your key.
 
 ```json
 {
@@ -58,21 +92,24 @@ The plugin interface is localized: Russian is used when Lampa’s language is Ru
 }
 ```
 
-3. In Lampa select Firebase, enter the copied address and the same key. The plugin adds `/lampa_sync/<key>/` automatically and creates the initial profile on first connection to an empty database. The `updatedAt` index is required for loading the latest watches.
+3. Select **Firebase** in Lampa, enter the database URL and the same key. The plugin adds `/lampa_sync/<key>/` automatically and creates the initial profile on first connection to an empty database.
 
-## PocketBase on your server
+> [!WARNING]
+> If you add the `lampa_sync` branch to an existing shared database, make sure its ancestors do not grant broader read or write access. The `updatedAt` index is required for loading the latest watches.
 
-Install [PocketBase](https://pocketbase.io/docs/) on a server or in a container. For Proxmox there is a [community LXC script](https://community-scripts.org/scripts/pocketbase). Publish the server through an HTTPS reverse proxy with a certificate trusted by the devices. The proxy must pass the `X-Sync-Key` header and CORS preflight requests; if you restrict CORS, allow Lampa’s origin and the `X-Sync-Key` and `Content-Type` headers.
+### PocketBase
 
-In the admin panel create three Base collections:
+Install [PocketBase](https://pocketbase.io/docs/) on a server or in a container (for Proxmox there is a [community LXC script](https://community-scripts.org/scripts/pocketbase)) and publish it over HTTPS through a reverse proxy that passes the `X-Sync-Key` header and CORS preflight requests.
+
+Create three Base collections:
 
 | Collection | Fields |
 | --- | --- |
-| `sync_profiles` | `name` — required Text; `avatar` — Text; `created` and `updated` — Autodate. |
-| `sync_settings` | `default_profile` — Relation to `sync_profiles`, max 1, no cascade delete. The adapter creates record `lwssyncsettings` when needed; you do not need to add it manually. |
-| `sync_history` | `profile` — required Relation to `sync_profiles`, max 1, Cascade delete enabled; `content_key` (required), `content_id`, `title`, `img`, `source`, `hash`, `component`, `device` — Text; `season`, `episode`, `time`, `duration`, `percent` — Number; `completed` — Bool; `card` — JSON; `updated` — Autodate. |
+| `sync_profiles` | `name` — required Text; `avatar` — Text; `created`, `updated` — Autodate. |
+| `sync_settings` | `default_profile` — Relation to `sync_profiles`, max 1, no cascade delete. The adapter creates record `lwssyncsettings` when needed. |
+| `sync_history` | `profile` — required Relation to `sync_profiles`, max 1, Cascade delete; `content_key` (required), `content_id`, `title`, `img`, `source`, `hash`, `component`, `device` — Text; `season`, `episode`, `time`, `duration`, `percent` — Number; `completed` — Bool; `card` — JSON; `updated` — Autodate. |
 
-For `created` enable autofill on create; for `updated` enable autofill on create and update. The plugin uses `updated` as the server-side timestamp of the progress record. Add this index to `sync_history`:
+Enable autofill on create for `created`, and on create and update for `updated`. Add this unique index to `sync_history`:
 
 ```sql
 CREATE UNIQUE INDEX idx_sync_history_profile_content ON sync_history (profile, content_key);
@@ -84,24 +121,33 @@ On all three collections set the same non-empty API rule for **List, View, Creat
 @request.headers.x_sync_key = "<key>"
 ```
 
-In Lampa select PocketBase, enter the root HTTPS proxy address and the key. Do not use the PocketBase administrator password as the key.
+Select **PocketBase** in Lampa, enter the root HTTPS proxy URL and the key. Do not use the PocketBase administrator password as the key.
 
 ## How it works
 
-- Progress is saved to the cloud with a 15-second debounce; queued changes are retried after 5 seconds on failure.
+- Progress is uploaded with a 15-second debounce; failed uploads retry after 5 seconds.
 - The active profile’s cloud history is polled every 60 seconds.
-- Lampa’s local `Timeline` and “History” bookmarks are rebuilt from the active profile’s cloud/mirror records, so stale records from other profiles do not leak into the active profile.
-- The “Continue watching” row shows unfinished records of the active profile with posters, episode badges and progress bars.
-- The header profile button opens the profile list; the selected profile is kept locally and synchronized with the database.
+- The local mirror stores the active profile’s records, so the “Continue watching” row and history work without a network connection.
+- Lampa’s `Timeline` and “History” bookmarks are rebuilt from the active profile’s cloud/mirror records.
+- Clicking a card resumes playback from the saved timecode, season and episode.
 
-## Limitations v1
+## Development
 
-- There is no history import or migration between backends. The local mirror and outbox are tied to profile identifiers rather than the database URL: do not point the same device at someone else’s database.
+| Command | Purpose |
+| --- | --- |
+| `npm run typecheck` | TypeScript type check (no emit). |
+| `npm run build` | Compile to ES5 and bundle `dist/watch-sync.js`. |
+| `npm run check:es5` | Check the bundle for ES5 syntax and forbidden APIs. |
+| `npm test` | Run the Vitest suite. |
+
+The project uses TypeScript, esbuild, Vitest and Lampa’s global `$`; jQuery is not bundled.
+
+## Limitations
+
+- No history import or migration between backends. The local mirror and outbox are tied to profile identifiers, not the database URL — do not point the same device at another database.
 - HTTPS only. Data is not encrypted by the plugin on the server; HTTPS protects it in transit.
-- One shared home key gives full access to all profiles’ data, including deletion. The key is stored in `Lampa.Storage`; Firebase sends it in the URL, PocketBase in the `X-Sync-Key` header. Do not publish the key, Firebase request URLs or network dumps; do not log the key on the proxy.
+- One shared key grants full access to all profiles’ data, including deletion. The key is stored in `Lampa.Storage`; Firebase sends it in the URL, PocketBase in the `X-Sync-Key` header.
 
-## License
+---
 
-Copyright (C) 2026 Nikita Kudiyarov ([@mo3g666](https://github.com/mo3g666)).
-
-Licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
+Copyright © 2026 Nikita Kudiyarov
