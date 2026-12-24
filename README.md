@@ -99,3 +99,7 @@ In Lampa select PocketBase, enter the root HTTPS proxy address and the key. Do n
 - There is no history import or migration between backends. The local mirror and outbox are tied to profile identifiers rather than the database URL: do not point the same device at someone else’s database.
 - HTTPS only. Data is not encrypted by the plugin on the server; HTTPS protects it in transit.
 - One shared home key gives full access to all profiles’ data, including deletion. The key is stored in `Lampa.Storage`; Firebase sends it in the URL, PocketBase in the `X-Sync-Key` header. Do not publish the key, Firebase request URLs or network dumps; do not log the key on the proxy.
+
+## License
+
+Licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
