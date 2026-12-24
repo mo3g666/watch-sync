@@ -1,0 +1,445 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import * as vm from 'node:vm';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHost } from './helpers/host';
+
+const base = 'https://fb.test/lampa_sync/secret';
+const main = { id: 'main', name: 'Основной', avatar: 'a1', createdAt: 1 };
+const p2 = { id: 'p2', name: 'Второй', avatar: 'a2', createdAt: 2 };
+let code: string;
+
+function setup(appReady: boolean, configured = true) {
+  const host = createHost({ appReady });
+  if (configured) {
+    host.storageSet('lws_enabled', true);
+    host.storageSet('lws_backend', 'firebase');
+    host.storageSet('lws_url', 'https://fb.test');
+    host.storageSet('lws_key', 'secret');
+  }
+  host.onAjax = opts => {
+    const url = new URL(opts.url);
+    expect(opts.dataType).toBe('json');
+    expect(url.pathname.startsWith('/lampa_sync/secret/')).toBe(true);
+    const path = url.pathname.slice('/lampa_sync/secret/'.length);
+    if (opts.type === 'GET') {
+      if (path === 'profiles.json') return opts.success({ main });
+      if (path === 'meta/default.json') return opts.success('main');
+      if (path === 'history.json' || path === 'history/main.json') return opts.success({});
+    }
+    if (opts.type === 'PUT' && path === 'history/main/tmdb_123.json') {
+      return opts.success({ ...JSON.parse(opts.data!), updatedAt: 2 });
+    }
+    throw new Error('Unexpected AJAX operation: ' + opts.type + ' ' + path);
+  };
+  vm.runInNewContext(code, host.sandboxGlobals);
+  return host;
+}
+
+function twoProfiles() {
+  const host = setup(false);
+  const respond = host.onAjax;
+  const remote: Record<string, typeof main> = { main, p2 };
+  host.onAjax = opts => {
+    const path = new URL(opts.url).pathname;
+    if (path.endsWith('/profiles.json') && opts.type === 'GET') return opts.success(remote);
+    if (path.endsWith('/profiles/p2.json') && opts.type === 'DELETE') {
+      delete remote.p2;
+      return opts.success(null);
+    }
+    if (path.endsWith('/history/p2.json')) return opts.success(null);
+    respond(opts);
+  };
+  return { host, remote };
+}
+
+function choose(host: ReturnType<typeof setup>, title: string): void {
+  const select = host.selectCalls[host.selectCalls.length - 1];
+  const item = select?.items.find(entry => entry.title === title);
+  expect(item).toBeDefined();
+  select.onSelect!(item!);
+}
+
+function change(host: ReturnType<typeof setup>, name: string, value: unknown): void {
+  const setting = host.settingsParams.find(item => item.param.name === name);
+  expect(setting).toBeDefined();
+  host.storageSet(name, value);
+  setting!.onChange(value);
+}
+
+function seedMirror(
+  host: ReturnType<typeof setup>,
+  profileId: string,
+  record: Record<string, unknown>,
+): void {
+  const records: Record<string, unknown> = {};
+  records[String(record.key)] = record;
+  // Create the object inside the sandbox realm so mirror validation sees the
+  // same Object prototype as the bundle.
+  vm.runInNewContext(
+    'Lampa.Storage.set(' + JSON.stringify('lws_mirror_' + profileId) + ', '
+      + JSON.stringify(records) + ')',
+    host.sandboxGlobals,
+  );
+}
+
+describe('plugin bundle integration', () => {
+  beforeAll(() => {
+    execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: process.cwd() });
+    code = readFileSync('dist/watch-sync.js', 'utf8');
+  });
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('mounts silently with empty storage and connects once settings are supplied', () => {
+    const host = setup(false, false);
+    host.emitApp({ type: 'ready' });
+    expect(host.ajaxCalls).toEqual([]);
+    expect(host.noty).toEqual([]);
+    expect(host.settingsComponents.map(item => item.component)).toEqual(['lwsync']);
+    expect(host.domHas('.lws-profile-btn')).toBe(true);
+
+    host.storageSet('lws_backend', 'firebase');
+    host.storageSet('lws_url', 'https://fb.test');
+    host.storageSet('lws_key', 'secret');
+    change(host, 'lws_enabled', 'true');
+    expect(host.ajaxCalls[0]).toMatchObject({ type: 'GET', url: base + '/profiles.json' });
+    expect(host.storageGet('lws_active_profile')).toBe('main');
+    expect(host.noty).toEqual([]);
+  });
+
+  it('boots once after app readiness and flushes captured progress from the outbox', () => {
+    const host = setup(false);
+    expect(host.settingsComponents).toHaveLength(0);
+    expect(host.domHas('.lws-profile-btn')).toBe(false);
+    expect(host.ajaxCalls).toHaveLength(0);
+
+    host.emitApp({ type: 'ready' });
+    host.emitApp({ type: 'ready' });
+    vm.runInNewContext(code, host.sandboxGlobals);
+    expect(host.settingsComponents.map(item => item.component)).toEqual(['lwsync']);
+    expect(host.domHas('.lws-profile-btn')).toBe(true);
+    expect(host.settingsParams.map(item => item.param)).toEqual([
+      { name: 'lws_enabled', type: 'trigger', default: true },
+      { name: 'lws_backend', type: 'select', values: { firebase: 'Firebase', pocketbase: 'PocketBase' }, default: 'firebase' },
+      { name: 'lws_url', type: 'input', values: '', default: '', placeholder: 'https://...' },
+      { name: 'lws_key', type: 'input', values: '', default: '', placeholder: 'секретный ключ' },
+      { name: 'lws_row', type: 'trigger', default: true },
+      { name: 'lws_hide_cub', type: 'trigger', default: true },
+      { name: 'lws_debug', type: 'trigger', default: false },
+    ]);
+
+    host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    const draft = { key: 'tmdb_123', title: 'BB', time: 100, duration: 1000, hash: 'h1' };
+    expect(host.storageGet('lws_outbox')).toMatchObject({ main: { tmdb_123: draft } });
+    expect(host.storageGet('lws_device')).toMatch(/^d[a-z0-9]+$/);
+    expect(host.ajaxCalls.filter(call => call.type === 'PUT')).toHaveLength(0);
+
+    vi.advanceTimersByTime(15000);
+    const writes = host.ajaxCalls.filter(call => call.type === 'PUT');
+    expect(writes).toHaveLength(1);
+    expect(writes[0].url).toBe(base + '/history/main/tmdb_123.json');
+    expect(JSON.parse(writes[0].data!)).toMatchObject(draft);
+    expect(host.storageGet('lws_outbox')).toEqual({});
+  });
+
+  it('inserts the row on main activity start after boot, without waiting for a retry', () => {
+    const host = setup(false);
+    const active = host.Lampa.Activity.active;
+    host.Lampa.Activity.active = () => ({ component: 'full', activity: {} });
+    seedMirror(host, 'main', {
+      key: 'tmdb_123', id: 123, title: 'BB', img: 'https://img.test/bb.jpg', source: 'tmdb',
+      season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
+      hash: 'h1', card: null, updatedAt: 100,
+    });
+    host.emitApp({ type: 'ready' });
+    expect(host.domHas('.lwsync-row')).toBe(false);
+
+    host.Lampa.Activity.active = active;
+    host.emitActivity({ type: 'start', component: 'full' });
+    expect(host.domHas('.lwsync-row')).toBe(false);
+    host.emitActivity({ type: 'start', component: 'main' });
+    expect(host.domHas('.lwsync-row')).toBe(true);
+  });
+
+  it('boots synchronously if ready and uses new connection settings immediately', () => {
+    const host = setup(true);
+    expect(host.domHas('.lws-profile-btn')).toBe(true);
+    expect(host.ajaxCalls.some(call => call.url === base + '/profiles.json')).toBe(true);
+
+    host.ajaxCalls.length = 0;
+    change(host, 'lws_url', 'https://other.test');
+    expect(host.ajaxCalls.length).toBeGreaterThan(0);
+    expect(host.ajaxCalls.every(call => call.url.startsWith('https://other.test/'))).toBe(true);
+  });
+
+  it('does not treat inactive profiles from the previous database as remotely deleted', () => {
+    const host = setup(false);
+    const respond = host.onAjax;
+    host.onAjax = opts => {
+      if (opts.url === base + '/profiles.json') return opts.success({ main, p2 });
+      if (opts.url === base + '/history/p2.json') return opts.success({});
+      respond(opts);
+    };
+    host.storageSet('lws_snap_file_view_p2', { prior: { time: 100 } });
+    host.emitApp({ type: 'ready' });
+
+    change(host, 'lws_url', 'https://other.test');
+
+    expect(host.ajaxCalls.some(call => call.url === 'https://other.test/lampa_sync/secret/history/main.json')).toBe(true);
+    expect(host.storageGet('lws_snap_file_view_p2')).toEqual({ prior: { time: 100 } });
+  });
+
+  it('does not use an old profile list to clean history after switching databases', () => {
+    const host = setup(false);
+    const respond = host.onAjax;
+    let finishOldRead: (() => void) | undefined;
+    host.onAjax = opts => {
+      if (opts.url === base + '/profiles.json') {
+        finishOldRead = () => opts.success({ old: { id: 'old', name: 'Old', avatar: 'a1', createdAt: 1 } });
+      } else if (opts.url === base + '/meta/default.json') {
+        opts.success('old');
+      } else if (opts.url.endsWith('/history.json?shallow=true')) {
+        opts.success({ main: true });
+      } else if (opts.type === 'DELETE' || opts.url.includes('/history/old.json')) {
+        opts.success(null);
+      } else {
+        respond(opts);
+      }
+    };
+    host.emitApp({ type: 'ready' });
+    const marker = host.ajaxCalls.length;
+    change(host, 'lws_url', 'https://other.test');
+    const callsAfterApply = host.ajaxCalls.length;
+    expect(finishOldRead).toBeDefined();
+    finishOldRead!();
+    vi.advanceTimersByTime(0);
+
+    const newCalls = host.ajaxCalls.slice(marker);
+    expect(newCalls.filter(call => new URL(call.url).hostname === 'fb.test')).toEqual([]);
+    expect(host.ajaxCalls).toHaveLength(callsAfterApply);
+    expect(newCalls[0]?.url).toBe('https://other.test/lampa_sync/secret/profiles.json');
+    expect(newCalls.every(call => call.type === 'GET')).toBe(true);
+    expect(newCalls.some(call => call.url.includes('/history/old.json'))).toBe(false);
+    expect(host.storageGet('lws_active_profile')).toBe('main');
+    expect(host.noty).toEqual([]);
+  });
+
+  it('aborts an old profile deletion chain without a user toast after an endpoint switch', () => {
+    const { host } = twoProfiles();
+    host.emitApp({ type: 'ready' });
+    const respond = host.onAjax;
+    let finishDelete: (() => void) | undefined;
+    host.onAjax = opts => {
+      if (opts.type === 'DELETE' && opts.url === base + '/history/p2.json') {
+        finishDelete = () => opts.success(null);
+      } else {
+        respond(opts);
+      }
+    };
+    host.$('.lws-profile-btn').trigger('hover:enter');
+    choose(host, 'Управление профилями');
+    choose(host, 'Второй');
+    choose(host, 'Удалить');
+    choose(host, 'Удалить навсегда');
+
+    change(host, 'lws_url', 'https://other.test');
+    const count = host.ajaxCalls.length;
+    expect(finishDelete).toBeDefined();
+    finishDelete!();
+    expect(host.ajaxCalls).toHaveLength(count);
+    expect(host.noty).toEqual([]);
+  });
+
+  it('resumes refresh and polling when sync is re-enabled', () => {
+    const host = setup(false);
+    const respond = host.onAjax;
+    let finishOldRead: (() => void) | undefined;
+    host.onAjax = opts => {
+      if (opts.url === base + '/profiles.json' && !finishOldRead) {
+        finishOldRead = () => opts.success(null);
+      } else {
+        respond(opts);
+      }
+    };
+    host.emitApp({ type: 'ready' });
+    change(host, 'lws_enabled', false);
+    host.ajaxCalls.length = 0;
+    vi.advanceTimersByTime(60000);
+    expect(host.ajaxCalls).toEqual([]);
+
+    change(host, 'lws_enabled', 'true');
+    const stateReads = () => host.ajaxCalls.filter(call => call.type === 'GET' && call.url === base + '/profiles.json');
+    expect(stateReads()).toHaveLength(1);
+    const count = host.ajaxCalls.length;
+    expect(finishOldRead).toBeDefined();
+    finishOldRead!();
+    expect(host.ajaxCalls).toHaveLength(count);
+    vi.advanceTimersByTime(60000);
+    expect(stateReads()).toHaveLength(2);
+    expect(host.noty).toEqual([]);
+  });
+
+  it('announces fallback to the named default once if the active profile disappears', () => {
+    const { host, remote } = twoProfiles();
+    host.storageSet('lws_active_profile', 'p2');
+    host.emitApp({ type: 'ready' });
+    expect(host.$('.lws-profile-btn').attr('title')).toBe('Второй');
+    delete remote.p2;
+    vi.advanceTimersByTime(60000);
+
+    expect(host.storageGet('lws_active_profile')).toBe('main');
+    expect(host.$('.lws-profile-btn').attr('title')).toBe('Основной');
+    expect(host.noty).toEqual(['Профиль удалён — переключено на «Основной»']);
+  });
+
+  it('blocks switching profiles while the player is open and shows one notice', () => {
+    const { host } = twoProfiles();
+    host.emitApp({ type: 'ready' });
+    host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });
+    host.$('.lws-profile-btn').trigger('hover:enter');
+    choose(host, 'Второй');
+
+    expect(host.storageGet('lws_active_profile')).toBe('main');
+    expect(host.selectCalls[host.selectCalls.length - 1].title).toBe('Профили');
+    expect(host.noty).toEqual(['Сначала закройте плеер']);
+  });
+
+  it('removes an active non-default profile and rebuilds Timeline from the default mirror', () => {
+    const { host, remote } = twoProfiles();
+    host.storageSet('lws_active_profile', 'p2');
+    host.storageSet('lws_snap_file_view_main', { stale: { time: 100, duration: 1000 } });
+    seedMirror(host, 'main', {
+      key: 'tmdb_321', id: 321, title: 'Main', img: '', source: 'tmdb', season: 0, episode: 0,
+      time: 100, duration: 1000, percent: 10, completed: false, hash: 'mainHash', updatedAt: 1,
+    });
+    host.emitApp({ type: 'ready' });
+    host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    expect(host.storageGet('lws_outbox')).toMatchObject({ p2: { tmdb_123: { time: 100 } } });
+    expect(host.storageGet('lws_mirror_p2')).toBeDefined();
+    host.storageSet('lws_snap_file_view_p2', { h1: { time: 100, duration: 1000 } });
+
+    const marker = host.ajaxCalls.length;
+    host.$('.lws-profile-btn').trigger('hover:enter');
+    choose(host, 'Управление профилями');
+    choose(host, 'Второй');
+    choose(host, 'Удалить');
+    choose(host, 'Удалить навсегда');
+
+    expect(remote.p2).toBeUndefined();
+    expect(host.ajaxCalls.slice(marker, marker + 3).map(call => [call.type, call.url])).toEqual([
+      ['DELETE', base + '/history/p2.json'],
+      ['DELETE', base + '/profiles/p2.json'],
+      ['GET', base + '/profiles.json'],
+    ]);
+    expect(host.storageGet('lws_active_profile')).toBe('main');
+    expect(host.storageGet('lws_outbox')).toEqual({});
+    expect(host.storageGet('lws_mirror_p2')).toBeUndefined();
+    expect(host.storageGet('lws_snap_file_view_p2')).toBeUndefined();
+    expect(host.Lampa.Timeline.views).toEqual({
+      mainHash: { time: 100, duration: 1000, percent: 10, profile: 0, updated: 1, card: 'movie_321' },
+    });
+  });
+
+  it('reports a sanitized debug error for empty connection settings', () => {
+    const host = setup(true, false);
+    change(host, 'lws_debug', 'true');
+    expect(host.ajaxCalls).toEqual([]);
+    expect(host.noty).toEqual(['WS: Ошибка подключения']);
+  });
+
+  it('pings even if sync is off and reports a sanitized debug error', () => {
+    const host = setup(true);
+    change(host, 'lws_enabled', false);
+    host.ajaxCalls.length = 0;
+    host.noty.length = 0;
+    host.onAjax = opts => opts.error({ status: 403, responseText: 'secret' });
+
+    change(host, 'lws_debug', 'true');
+    expect(host.ajaxCalls.map(call => [call.type, call.url])).toEqual([['GET', base + '/profiles.json']]);
+    expect(host.noty).toEqual(['WS: Ошибка подключения']);
+  });
+
+  const offlineCases = [
+    {
+      profileId: 'main',
+      stored: {
+        key: 'tmdb_123', id: 123, title: 'BB', img: 'https://img.test/bb.jpg', source: 'tmdb',
+        season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
+        hash: 'h1', component: '', card: { id: 123, title: 'BB', source: 'tmdb' },
+        updatedAt: 100, device: 'dev1', pending: true,
+      },
+      next: { id: 456, title: 'CC', hash: 'h2', key: 'tmdb_456' },
+    },
+    {
+      profileId: 'p2',
+      stored: {
+        key: 'tmdb_456', id: 456, title: 'CC', img: 'https://img.test/cc.jpg', source: 'tmdb',
+        season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
+        hash: 'h4', component: '', card: { id: 456, title: 'CC', source: 'tmdb' },
+        updatedAt: 100, device: 'dev1', pending: true,
+      },
+      next: { id: 789, title: 'DD', hash: 'h3', key: 'tmdb_789' },
+    },
+  ];
+
+  it.each(offlineCases)(
+    'shows the continue row and launches offline from the "$profileId" mirror on a cold start',
+    ({ profileId, stored, next }) => {
+      const host = createHost({ appReady: false });
+      host.storageSet('lws_enabled', true);
+      host.storageSet('lws_backend', 'firebase');
+      host.storageSet('lws_url', 'https://fb.test');
+      host.storageSet('lws_key', 'secret');
+      host.storageSet('lws_active_profile', profileId);
+      host.onAjax = opts => opts.error({ status: 0, responseText: 'offline' });
+
+      vm.runInNewContext(code, host.sandboxGlobals);
+      seedMirror(host, profileId, stored);
+      host.emitApp({ type: 'ready' });
+
+      expect(host.ajaxCalls.length).toBeGreaterThan(0);
+      expect(host.domHas('.lwsync-row')).toBe(true);
+      expect(host.interactionLines).toHaveLength(1);
+      const results = host.interactionLines[0].opts.results || [];
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({ lwsync: stored });
+      expect(host.noty).toEqual([]);
+
+      const line = host.interactionLines[0];
+      expect(typeof line.onSelect).toBe('function');
+      line.onSelect!(null, results[0]);
+      expect(host.pushed[host.pushed.length - 1]).toMatchObject({
+        component: 'full', id: stored.id, title: stored.title,
+      });
+      expect(host.noty).toEqual(['Продолжаем с 2:00']);
+
+      host.emitPlayer('start', { card: { id: next.id, title: next.title, source: 'tmdb' }, timeline: { hash: next.hash } });
+      host.emitTimelineUpdate(next.hash, { time: 200, duration: 1000, updated: 1 });
+      const outbox = host.storageGet<Record<string, Record<string, unknown>>>('lws_outbox');
+      expect(Object.keys(outbox)).toEqual([profileId]);
+      expect(outbox[profileId][next.key]).toMatchObject({ key: next.key, time: 200, duration: 1000 });
+      const mirror = host.storageGet<Record<string, Record<string, unknown>>>('lws_mirror_' + profileId);
+      expect(mirror[stored.key]).toMatchObject({ time: stored.time, pending: true });
+      expect(mirror[next.key]).toMatchObject({
+        key: next.key, id: String(next.id), title: next.title, time: 200, duration: 1000, pending: true,
+      });
+      expect(host.noty).toEqual(['Продолжаем с 2:00']);
+    },
+  );
+
+  it('does not send a queued write or debug probe to an HTTP endpoint', () => {
+    const host = setup(true);
+    host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    host.ajaxCalls.length = 0;
+
+    change(host, 'lws_url', 'http://fb.test');
+    change(host, 'lws_debug', true);
+    vi.advanceTimersByTime(60000);
+    expect(host.ajaxCalls).toHaveLength(0);
+    expect(host.storageGet('lws_outbox')).toMatchObject({ main: { tmdb_123: { time: 100 } } });
+  });
+});

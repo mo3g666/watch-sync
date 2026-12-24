@@ -1,0 +1,86 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck, build, check and test
+        run: |
+          npm run typecheck
+          npm run build
+          npm run check:es5
+          npm test
+
+      - name: Prepare Pages site
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          cp dist/watch-sync.js _site/watch-sync.js
+          sha256sum _site/watch-sync.js | awk '{print $1 "  watch-sync.js"}' > _site/watch-sync.js.sha256
+          cat > _site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Watch Sync for Lampa</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+              code { background: #f2f2f2; padding: 0.1em 0.3em; border-radius: 4px; }
+              a { color: #0969da; }
+            </style>
+          </head>
+          <body>
+            <h1>Watch Sync for Lampa</h1>
+            <p>Plugin bundle: <a href="./watch-sync.js">watch-sync.js</a></p>
+            <p>Lampa → Settings → Extensions → Add plugin:</p>
+            <p><code>https://mo3g666.github.io/watch-sync/watch-sync.js</code></p>
+            <p><a href="https://github.com/mo3g666/watch-sync">Source code and documentation</a> · <a href="./watch-sync.js.sha256">SHA-256 checksum</a></p>
+          </body>
+          </html>
+          EOF
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

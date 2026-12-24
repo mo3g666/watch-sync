@@ -1,0 +1,304 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Capture } from '../src/capture';
+import { getConfig, KEYS, LIMITS } from '../src/config';
+import { MirrorStore } from '../src/mirror';
+import { Outbox } from '../src/outbox';
+import { lampaStore } from '../src/storage';
+import { withTimelineSuppressed } from '../src/timelineGuard';
+import { createHost } from './helpers/host';
+
+let host: ReturnType<typeof createHost>;
+let store: ReturnType<typeof lampaStore>;
+let outbox: Outbox;
+let mirror: MirrorStore;
+let capture: Capture;
+let queued: Array<{ profileId: string; key: string }>;
+let destroyed: number;
+
+function makeCapture(): Capture {
+  return new Capture({
+    outbox,
+    mirrorFor: (profileId: string) => new MirrorStore(store, profileId),
+    getActiveProfileId: () => 'p1',
+    getDeviceId: () => 'dev1',
+    getConfig,
+    onQueued: (profileId: string, key: string) => {
+      queued.push({ profileId, key });
+    },
+    onPlayerDestroyed: () => {
+      destroyed += 1;
+    },
+  });
+}
+
+const firstPlay = {
+  card: { id: 123, title: 'BB', source: 'tmdb' },
+  season: 1,
+  episode: 5,
+  timeline: { hash: 'h1' },
+};
+
+beforeEach(() => {
+  host = createHost();
+  store = lampaStore();
+  outbox = new Outbox(store);
+  mirror = new MirrorStore(store, 'p1');
+  queued = [];
+  destroyed = 0;
+  capture = makeCapture();
+});
+
+describe('capture', () => {
+  it('captures a timeline update after player start into outbox and mirror', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record).not.toBeNull();
+    expect(record?.time).toBe(100);
+    expect(record?.title).toBe('BB');
+    expect(record?.season).toBe(1);
+    expect(record?.episode).toBe(5);
+    expect(record?.device).toBe('dev1');
+    expect(record).not.toHaveProperty('pending');
+    expect(record).not.toHaveProperty('updatedAt');
+
+    const mirrorRecord = mirror.get('tmdb_123');
+    expect(mirrorRecord).not.toBeNull();
+    expect(mirrorRecord?.pending).toBe(true);
+    expect(mirrorRecord?.updatedAt).toBeGreaterThan(0);
+    expect(mirrorRecord?.time).toBe(100);
+    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_123' }]);
+  });
+
+  it('evicts the oldest mirror entry when new progress exceeds the limit', () => {
+    capture.handlePlayerStart(firstPlay);
+    capture.handleTimelineUpdate('h1', { time: 100, duration: 1000 });
+    const template = mirror.get('tmdb_123')!;
+    mirror.clear();
+    for (let i = 0; i < LIMITS.MIRROR_LIMIT; i += 1) {
+      mirror.put({ ...template, key: 'old-' + i, updatedAt: i });
+    }
+
+    capture.handleTimelineUpdate('h1', { time: 120, duration: 1000 });
+
+    expect(Object.keys(mirror.all())).toHaveLength(LIMITS.MIRROR_LIMIT);
+    expect(mirror.get('old-0')).toBeNull();
+    expect(mirror.get('tmdb_123')).toMatchObject({ time: 120, pending: true });
+  });
+
+  it('keeps progress queued when the mirror write hits a storage quota', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    const set = store.set.bind(store);
+    vi.spyOn(store, 'set').mockImplementation((key, value) => {
+      if (key === KEYS.MIRROR_PREFIX + 'p1') throw new Error('quota');
+      set(key, value);
+    });
+
+    expect(() => host.emitTimelineUpdate('h1', { time: 100, duration: 1000 })).not.toThrow();
+    expect(outbox.get('p1', 'tmdb_123')).toMatchObject({ time: 100 });
+    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_123' }]);
+  });
+
+  it('ignores updates when no play metadata is available', () => {
+    capture.start();
+    host.emitPlayer('start', {});
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    expect(outbox.entries()).toEqual([]);
+    expect(mirror.all()).toEqual({});
+    expect(queued).toEqual([]);
+  });
+
+  it('marks near-finished playback as completed at full duration', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record?.completed).toBe(true);
+    expect(record?.time).toBe(1000);
+    expect(record?.percent).toBe(100);
+  });
+
+  it('skips updates below the minimum watch time', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 10, duration: 1000, updated: 1 });
+
+    expect(outbox.entries()).toEqual([]);
+    expect(mirror.all()).toEqual({});
+    expect(queued).toEqual([]);
+  });
+
+  it('re-reads metadata for a new hash from the current play data', () => {
+    capture.start();
+    host.emitPlayer('start', { ...firstPlay, card: { id: 123, title: 'First', source: 'tmdb' } });
+    host.Lampa.Player.play({
+      card: { id: 456, title: 'Second', source: 'tmdb' },
+      timeline: { hash: 'h2' },
+    });
+    host.emitTimelineUpdate('h2', { time: 200, duration: 1000, updated: 2 });
+
+    const record = outbox.get('p1', 'tmdb_456');
+    expect(record).not.toBeNull();
+    expect(record?.title).toBe('Second');
+    expect(record?.time).toBe(200);
+    expect(record?.hash).toBe('h2');
+    expect(outbox.get('p1', 'tmdb_123')).toBeNull();
+    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_456' }]);
+  });
+
+  it('does not store discovered metadata whose hash differs from the update hash', () => {
+    capture.start();
+    host.emitPlayer('start', {});
+    host.Lampa.Player.play({
+      card: { id: 456, title: 'Second', source: 'tmdb' },
+      timeline: { hash: 'h2' },
+    });
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    expect(outbox.entries()).toEqual([]);
+    expect(mirror.all()).toEqual({});
+    expect(queued).toEqual([]);
+
+    host.Lampa.Player.play({
+      card: { id: 789, title: 'Third', source: 'tmdb' },
+      timeline: { hash: 'h1' },
+    });
+    host.emitTimelineUpdate('h1', { time: 150, duration: 1000, updated: 2 });
+
+    expect(outbox.get('p1', 'tmdb_456')).toBeNull();
+    expect(outbox.get('p1', 'tmdb_789')?.title).toBe('Third');
+    expect(outbox.get('p1', 'tmdb_789')?.time).toBe(150);
+  });
+
+  it('keeps using existing hashMeta when current player data belongs to another hash', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.Lampa.Player.play({
+      card: { id: 456, title: 'Second', source: 'tmdb' },
+      timeline: { hash: 'h2' },
+    });
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record).not.toBeNull();
+    expect(record?.title).toBe('BB');
+    expect(record?.time).toBe(100);
+    expect(record?.hash).toBe('h1');
+    expect(outbox.get('p1', 'tmdb_456')).toBeNull();
+    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_123' }]);
+  });
+
+  it('captures metadata from the Player.listener ready event', () => {
+    capture.start();
+    host.emitPlayer('ready', {
+      card: { id: 456, title: 'Ready', source: 'tmdb' },
+      timeline: { hash: 'h9' },
+    });
+    host.emitTimelineUpdate('h9', { time: 120, duration: 1000, updated: 1 });
+
+    const record = outbox.get('p1', 'tmdb_456');
+    expect(record).not.toBeNull();
+    expect(record?.title).toBe('Ready');
+    expect(record?.time).toBe(120);
+    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_456' }]);
+  });
+
+  it('refreshes metadata on ready after start', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitPlayer('ready', {
+      card: { id: 456, title: 'Second', source: 'tmdb' },
+      timeline: { hash: 'h2' },
+    });
+    host.emitTimelineUpdate('h2', { time: 200, duration: 1000, updated: 2 });
+
+    expect(outbox.get('p1', 'tmdb_456')?.title).toBe('Second');
+    expect(outbox.get('p1', 'tmdb_456')?.time).toBe(200);
+  });
+
+  it('falls back to Lampa.Listener player channel when Player.listener is missing', () => {
+    (host.Lampa.Player as any).listener = undefined;
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 110, duration: 1000, updated: 1 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record).not.toBeNull();
+    expect(record?.time).toBe(110);
+    expect(record?.title).toBe('BB');
+
+    host.emitPlayer('destroy');
+    expect(destroyed).toBe(1);
+  });
+
+  it('skips updates while timeline synchronization is suppressed', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    withTimelineSuppressed(() => {
+      capture.handleTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    });
+
+    expect(outbox.entries()).toEqual([]);
+    expect(mirror.all()).toEqual({});
+    expect(queued).toEqual([]);
+  });
+
+  it('deduplicates repeated update events and notifies once', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    const road = { time: 100, duration: 1000, updated: 1 };
+    host.emitTimelineUpdate('h1', road);
+    host.emitTimelineUpdate('h1', road);
+
+    expect(queued).toHaveLength(1);
+    expect(outbox.get('p1', 'tmdb_123')?.time).toBe(100);
+  });
+
+  it('falls back to Lampa.Listener state:changed when Timeline.listener is missing', () => {
+    (host.Lampa.Timeline as any).listener = undefined;
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 120, duration: 1000, updated: 3 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record?.time).toBe(120);
+    expect(queued).toHaveLength(1);
+  });
+
+  it('wraps Timeline.update when both listeners are unavailable', () => {
+    (host.Lampa.Timeline as any).listener = undefined;
+    (host.Lampa.Listener as any).follow = undefined;
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.Lampa.Timeline.update({ hash: 'h1', time: 130, duration: 1000, updated: 4 });
+
+    const record = outbox.get('p1', 'tmdb_123');
+    expect(record?.time).toBe(130);
+    expect(queued).toHaveLength(1);
+  });
+
+  it('notifies once and clears state when the player is destroyed', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    host.emitPlayer('destroy');
+
+    expect(destroyed).toBe(1);
+  });
+
+  it('subscribes only once when start is called twice', () => {
+    capture.start();
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    host.emitPlayer('destroy');
+
+    expect(queued).toHaveLength(1);
+    expect(destroyed).toBe(1);
+  });
+});

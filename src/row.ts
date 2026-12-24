@@ -1,0 +1,297 @@
+import { buildContinueItems, toCardData } from './rowModel';
+import { t } from './i18n';
+import type { MirrorRecord } from './types';
+
+export function rowTitle(): string {
+  return t('row.title');
+}
+
+export interface RowDeps {
+  getRecords: () => MirrorRecord[];
+  getShowRow: () => boolean;
+  onLaunch: (record: MirrorRecord) => void;
+  onSelectError?: (msg: string) => void;
+}
+
+interface MainContext {
+  comp: any;
+  render: any;
+}
+
+interface LineLike {
+  create?: () => void;
+  render: (focus?: unknown) => any;
+  destroy?: () => void;
+  onSelect?: (target: any, cardData: any) => void;
+  onDown?: () => void;
+  onUp?: () => void;
+  onToggle?: () => void;
+  [key: string]: any;
+}
+
+export class ContinueRow {
+  readonly markerClass = 'lwsync-row';
+  private currentLine: LineLike | null = null;
+  private currentItems = '';
+  private comp: any = null;
+  private deferred = false;
+  private forceRefresh = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAttempts = 0;
+
+  constructor(private readonly deps: RowDeps) {}
+
+  refresh(force?: boolean): void {
+    if (!this.hasApi() || !this.deps.getShowRow()) {
+      this.remove();
+      return;
+    }
+    const items = buildContinueItems(this.deps.getRecords() || []);
+    if (items.length === 0) {
+      this.remove();
+      return;
+    }
+
+    const context = this.mainContext();
+    if (!context) {
+      this.detach();
+      this.scheduleRetry();
+      return;
+    }
+    this.clearRetry();
+    const comp = context.comp;
+    const itemsKey = JSON.stringify(items);
+    const mounted = this.currentLine && comp === this.comp && comp.items.indexOf(this.currentLine) !== -1
+      && context.render.find('.' + this.markerClass).length > 0;
+    if (mounted && this.currentItems === itemsKey) {
+      this.deferred = false;
+      return;
+    }
+    const forceRebuild = !!force || this.forceRefresh;
+    const wasFocused = !!mounted && comp.items[comp.active] === this.currentLine;
+    if (mounted && !forceRebuild && wasFocused) {
+      this.deferred = true;
+      return;
+    }
+
+    this.detach();
+
+    const line = new Lampa.InteractionLine({
+      title: rowTitle(),
+      results: items.map(toCardData),
+      noimage: true,
+      more: false,
+    }, {
+      nomore: true,
+      object: { source: 'tmdb' },
+    }) as LineLike;
+
+    if (typeof line.create === 'function') line.create();
+    this.wire(line, comp);
+    const html = line.render();
+    html.addClass(this.markerClass);
+    this.decorate(html);
+    this.insert(html, context.render);
+
+    comp.items.unshift(line);
+    if (wasFocused) {
+      comp.active = 0;
+      try {
+        const controller = typeof Lampa !== 'undefined' && Lampa.Controller
+          && typeof Lampa.Controller.enabled === 'function'
+          ? Lampa.Controller.enabled() : null;
+        if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
+      } catch (e) {
+        // Focus restoration must not prevent the refreshed row from rendering.
+      }
+    } else if (typeof comp.active === 'number') {
+      comp.active++;
+    }
+    this.comp = comp;
+    this.currentLine = line;
+    this.currentItems = itemsKey;
+    this.deferred = false;
+    try {
+      if (typeof Lampa !== 'undefined' && Lampa.Layer && typeof Lampa.Layer.visible === 'function') {
+        Lampa.Layer.visible(html);
+      }
+    } catch (e) {
+      // The row remains usable even if the host cannot scan for visible posters.
+    }
+  }
+
+  forceUpdate(): void {
+    this.refresh(true);
+  }
+
+  remove(): void {
+    this.clearRetry();
+    this.detach();
+  }
+
+  private scheduleRetry(): void {
+    if (this.retryTimer !== null || this.retryAttempts >= 40 || typeof setTimeout !== 'function') return;
+    this.retryAttempts++;
+    const timer = setTimeout(() => {
+      if (this.retryTimer !== timer) return;
+      this.retryTimer = null;
+      this.refresh();
+    }, 500);
+    this.retryTimer = timer;
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer !== null && typeof clearTimeout === 'function') clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.retryAttempts = 0;
+  }
+
+  private detach(): void {
+    const line = this.currentLine;
+    const comp = this.comp;
+    this.currentLine = null;
+    this.currentItems = '';
+    this.comp = null;
+    this.deferred = false;
+    if (!line) return;
+    try {
+      if (comp && Array.isArray(comp.items)) {
+        const index = comp.items.indexOf(line);
+        if (index !== -1) {
+          comp.items.splice(index, 1);
+          if (typeof comp.active === 'number' && comp.active > index) comp.active--;
+        }
+      }
+      if (typeof line.destroy === 'function') line.destroy();
+    } catch (e) {
+      // Host cleanup failures must not break the main screen.
+    }
+  }
+
+  private hasApi(): boolean {
+    if (typeof Lampa === 'undefined' || !Lampa) return false;
+    if (!Lampa.Activity || typeof Lampa.Activity.active !== 'function') return false;
+    if (!Lampa.InteractionLine) return false;
+    return typeof $ !== 'undefined';
+  }
+
+  private mainContext(): MainContext | null {
+    try {
+      const act = Lampa.Activity.active();
+      if (!act || act.component !== 'main' || !act.activity) return null;
+      if (typeof act.activity.render !== 'function') return null;
+      const comp = act.activity.component;
+      if (!comp || !Array.isArray(comp.items)) return null;
+      const render = act.activity.render();
+      if (!render || render.length === 0) return null;
+      return { comp, render };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  private wire(line: LineLike, comp: any): void {
+    const row = this;
+
+    line.onSelect = function (target: any, cardData: any) {
+      row.select(target, cardData);
+    };
+
+    line.onDown = function () {
+      const next = comp.items[1];
+      if (next) {
+        comp.active = 1;
+        if (typeof next.toggle === 'function') next.toggle();
+      }
+      row.runDeferred(false);
+    };
+
+    line.onUp = function () {
+      if (typeof Lampa.Controller !== 'undefined' && Lampa.Controller
+        && typeof Lampa.Controller.toggle === 'function') {
+        Lampa.Controller.toggle('head');
+      }
+      row.runDeferred(true);
+      if (typeof comp.active === 'number') comp.active = 0;
+    };
+
+    line.onToggle = function () {
+      comp.active = 0;
+      if (comp.scroll && typeof comp.scroll.update === 'function') {
+        comp.scroll.update(line.render(true));
+      }
+    };
+  }
+
+  private select(target: any, cardData: any): void {
+    const data = (cardData && cardData.lwsync) || (target && target.lwsync);
+    if (!data || !data.id) {
+      if (this.deps.onSelectError) this.deps.onSelectError(t('row.damaged'));
+      return;
+    }
+    this.deps.onLaunch(data as MirrorRecord);
+  }
+
+  private runDeferred(force: boolean): void {
+    if (!this.deferred) return;
+    this.deferred = false;
+    this.forceRefresh = force;
+    try {
+      this.refresh();
+    } catch (e) {
+      // Navigation away from the row must keep working even if rebuilding fails.
+    }
+    this.forceRefresh = false;
+  }
+
+  private insert(html: any, render: any): void {
+    const first = render.find('.items-line').first();
+    if (first.length) {
+      first.before(html);
+      return;
+    }
+    const wrap = render.find('.scroll__body').first();
+    if (wrap.length) wrap.prepend(html);
+    else render.prepend(html);
+  }
+
+  private decorate(html: any): void {
+    html.find('.card').each(function (this: any) {
+      const cardData = this ? this.card_data : null;
+      const record = cardData && cardData.lwsync;
+      if (!record) return;
+
+      const view = $(this).find('.card__view');
+      if (!view.length) return;
+
+      const season = Number(record.season) || 0;
+      const episode = Number(record.episode) || 0;
+      if (season > 0 || episode > 0) {
+        view.append($('<span class="lwsync-ep"></span>').text('S' + season + '·E' + episode).css({
+          position: 'absolute', left: '0.4em', top: '0.4em',
+          background: '#e50914', color: '#fff',
+          padding: '0.2em 0.5em', 'border-radius': '0.3em',
+          'font-size': '0.9em', 'z-index': 10, 'pointer-events': 'none',
+        }));
+      }
+
+      let percent: number;
+      if (typeof record.percent === 'number' && isFinite(record.percent)) {
+        percent = record.percent;
+      } else {
+        const time = Number(record.time) || 0;
+        const duration = Number(record.duration) || 0;
+        percent = duration > 0 ? time / duration * 100 : 0;
+      }
+      percent = Math.max(0, Math.min(100, percent));
+
+      view.append($('<div class="lwsync-bar"></div>').css({
+        position: 'absolute', left: 0, right: 0, bottom: 0,
+        height: '0.3em', background: 'rgba(0,0,0,.5)', 'z-index': 10,
+        'pointer-events': 'none',
+      }).append($('<div class="lwsync-bar-fill"></div>').css({
+        height: '100%', width: percent + '%', background: '#e50914',
+      })));
+    });
+  }
+}
