@@ -1,7 +1,7 @@
 # Watch Sync for Lampa
 
 <p align="center">
-  <img src="assets/cover.jpg" alt="Watch Sync for Lampa" width="100%">
+  <img src="assets/cover-en.jpg" alt="Watch Sync for Lampa" width="100%">
 </p>
 
 [![CI](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml)
