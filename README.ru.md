@@ -1,5 +1,9 @@
 # Watch Sync для Lampa
 
+<p align="center">
+  <img src="assets/cover.jpg" alt="Watch Sync для Lampa" width="100%">
+</p>
+
 [![CI](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/mo3g666/watch-sync/actions/workflows/ci.yml)
 [![Pages](https://github.com/mo3g666/watch-sync/actions/workflows/pages.yml/badge.svg)](https://github.com/mo3g666/watch-sync/actions/workflows/pages.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
