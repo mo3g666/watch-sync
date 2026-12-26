@@ -22,6 +22,7 @@ English | [Русский](README.ru.md)
 - **Remove from Continue watching** — uncheck “History” in the card action menu of a Watch Sync card to delete the title from the profile, Lampa history and the cloud on all devices.
 - **CUB sync off** — while Watch Sync is enabled and configured, Lampa’s CUB sync is disabled and the built-in home “Continue watching” row is hidden in favour of the Watch Sync row.
 - **Lampa history sync** — the local `Timeline` and “History” bookmarks are rebuilt from the active profile, so stale records from other profiles do not leak in.
+- **Bookmarks, Favorites and Watch Later** — the `book`, `like` and `wath` categories are synced between devices of the active profile. CUB marks (`look`, `viewed`, `scheduled`, `continued`, `thrown`) and `history` are not synced and are never lost. Checkbox changes in an open action menu are applied only after the menu closes, using the final checkbox state.
 - **Works offline** — local mirror and a persistent outbox keep changes until the network is back.
 - **Two storage backends** — Firebase Realtime Database (Spark-friendly REST) or self-hosted PocketBase.
 - **Localized UI** — Russian for Russian Lampa, English for all other languages.
@@ -101,27 +102,29 @@ Open **Settings → Watch Sync** in Lampa.
 3. Select **Firebase** in Lampa, enter the database URL and the same key. The plugin adds `/lampa_sync/<key>/` automatically and creates the initial profile on first connection to an empty database.
 
 > [!WARNING]
-> If you add the `lampa_sync` branch to an existing shared database, make sure its ancestors do not grant broader read or write access. The `updatedAt` index is required for loading the latest watches.
+> If you add the `lampa_sync` branch to an existing shared database, make sure its ancestors do not grant broader read or write access. The `updatedAt` index is required for loading the latest watches. Favorites are stored under `favorites/<profile>/<category>/<id>.json` and are covered by the same `$secret` rules.
 
 ### PocketBase
 
 Install [PocketBase](https://pocketbase.io/docs/) on a server or in a container (for Proxmox there is a [community LXC script](https://community-scripts.org/scripts/pocketbase)) and publish it over HTTPS through a reverse proxy that passes the `X-Sync-Key` header and CORS preflight requests.
 
-Create three Base collections:
+Create four Base collections:
 
 | Collection | Fields |
 | --- | --- |
 | `sync_profiles` | `name` — required Text; `avatar` — Text; `created`, `updated` — Autodate. |
 | `sync_settings` | `default_profile` — Relation to `sync_profiles`, max 1, no cascade delete. The adapter creates record `lwssyncsettings` when needed. |
 | `sync_history` | `profile` — required Relation to `sync_profiles`, max 1, Cascade delete; `content_key` (required), `content_id`, `title`, `img`, `source`, `hash`, `component`, `device` — Text; `season`, `episode`, `time`, `duration`, `percent` — Number; `completed` — Bool; `card` — JSON; `updated` — Autodate. |
+| `sync_favorites` | `profile` — required Relation to `sync_profiles`, max 1, Cascade delete; `category` (required) and `content_key` (required), `device` — Text; `card` — JSON; `created`, `updated` — Autodate. |
 
-Enable autofill on create for `created`, and on create and update for `updated`. Add this unique index to `sync_history`:
+Enable autofill on create for `created`, and on create and update for `updated`. Add these unique indexes:
 
 ```sql
 CREATE UNIQUE INDEX idx_sync_history_profile_content ON sync_history (profile, content_key);
+CREATE UNIQUE INDEX idx_sync_favorites_profile_category_key ON sync_favorites (profile, category, content_key);
 ```
 
-On all three collections set the same non-empty API rule for **List, View, Create, Update, Delete**, substituting your key:
+On all four collections set the same non-empty API rule for **List, View, Create, Update, Delete**, substituting your key:
 
 ```text
 @request.headers.x_sync_key = "<key>"
@@ -137,6 +140,7 @@ Select **PocketBase** in Lampa, enter the root HTTPS proxy URL and the key. Do n
 - Lampa’s `Timeline` and “History” bookmarks are rebuilt from the active profile’s cloud/mirror records.
 - Clicking a card resumes playback from the saved timecode, season and episode.
 - Removing a title is queued locally and sent as a cloud deletion with the same retry timer as progress uploads; on the next poll with an authoritative history snapshot (see Limitations), other devices drop records that are no longer in the cloud while keeping their pending changes.
+- Favorites (`book`, `like`, `wath`) are synced as separate cloud records keyed by `String(card.id)`. Merging is last-write-wins by modification time, while local changes and deletions live in their own `lws_fav_*` queue. The first successful pull merges existing local favorites with the cloud without dropping cloud records. Checkboxes unchecked and rechecked in an open action menu are not sent, and the cloud projection is not written into native `favorite` while the menu is open.
 
 ## Development
 
@@ -161,6 +165,7 @@ The project uses TypeScript, esbuild, Vitest and Lampa’s global `$`; jQuery is
 - PocketBase can return an empty HTTP 200 page when a list rule hides records. Watch Sync does not treat an ambiguous empty history or lookup as proof of deletion; a truly empty history can leave cached entries visible, or keep a deletion in the queue, until there is positive evidence or new local playback replaces it.
 - Firebase creates the initial profile only if absent and then reads the winning generation. Renaming a Firebase profile requires an ETag and cannot overwrite a recreated generation. A delayed successful history mutation is acknowledged only for its original intent and profile generation. If storage cannot retain a confirmation, only the previously recorded DELETE version is eligible for retry; old scoped deletion intents without version tracking are not blindly sent.
 - A next-episode placeholder replacing a pending deletion shields the previous episode even if the cloud timestamp is ahead of the TV clock. Copies of row cards can remove a title only with the token of the still-mounted card.
+- Favorites are keyed by the card `id`, like Lampa itself, so collisions of identical `id` values from different sources are inherited from Lampa. A profile’s favorites list is limited to `FAVORITES_LIMIT = 200` records; when the response is exactly at the limit, missing records are not treated as deleted. The stored card is a snapshot taken when it was added; source metadata changes do not rewrite an existing record until it is updated.
 - Player events with a distinguishable title, episode or hash cannot replace the active playback session. Identical timeline events with no session marker, and destroy events with no identity, cannot always be attributed to their original session.
 
 ---
