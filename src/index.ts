@@ -15,6 +15,7 @@ import { ProfilePanel } from './panel';
 import { PlayerController } from './player';
 import { ProfileManager } from './profiles';
 import { ContinueRow } from './row';
+import type { RowCardAction } from './row';
 import { registerSettings } from './settings';
 import { connectionFingerprint, connectionStorageKey } from './space';
 import { lampaStore, readMap } from './storage';
@@ -244,6 +245,53 @@ function boot(): void {
     }),
   };
   const panel = new ProfilePanel(panelActions, syncNotify);
+  let pendingFavoriteRemoval: RowCardAction | null = null;
+
+  function menuOpen(): boolean {
+    try {
+      return !!(typeof Lampa !== 'undefined' && Lampa && Lampa.Select
+        && typeof Lampa.Select.opened === 'function' && Lampa.Select.opened());
+    } catch {
+      return false;
+    }
+  }
+
+  function settlePendingFavoriteRemoval(active: any): void {
+    const action = pendingFavoriteRemoval;
+    pendingFavoriteRemoval = null;
+    if (!action) return;
+    const items = active && Array.isArray(active.items) ? active.items : null;
+    let historyItem: any = null;
+    if (items) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item && item.where === 'history' && item.checkbox) {
+          historyItem = item;
+          break;
+        }
+      }
+    }
+    if (historyItem && historyItem.checked === false) {
+      sync.removeActiveRecord(action.key, action.profileId, action.space);
+    }
+  }
+
+  function bindMenuClose(): void {
+    const select = typeof Lampa !== 'undefined' && Lampa ? Lampa.Select : null;
+    const listener = select && select.listener;
+    if (!listener || typeof listener.follow !== 'function') return;
+    listener.follow('close', (event: any) => {
+      settlePendingFavoriteRemoval(event && event.active);
+    });
+    listener.follow('hide', (event: any) => {
+      if (!pendingFavoriteRemoval) return;
+      const active = event && event.active;
+      setTimeout(() => {
+        if (pendingFavoriteRemoval) settlePendingFavoriteRemoval(active);
+      }, 0);
+    });
+    listener.follow('preshow', () => { pendingFavoriteRemoval = null; });
+  }
 
   function initializeConnection(): boolean {
     binding = null;
@@ -292,10 +340,14 @@ function boot(): void {
   player.hookPlayer();
   hookFavoriteRemove((record, profileId, card) => {
     const action = row.actionFor(card);
-    if (action && action.key === record.key && action.profileId === profileId) {
-      sync.removeActiveRecord(action.key, action.profileId, action.space);
+    if (!action || action.key !== record.key || action.profileId !== profileId) return;
+    if (menuOpen()) {
+      pendingFavoriteRemoval = action;
+      return;
     }
+    sync.removeActiveRecord(action.key, action.profileId, action.space);
   });
+  bindMenuClose();
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
     Lampa.Listener.follow('activity', (event: { type?: string; component?: string } | null) => {

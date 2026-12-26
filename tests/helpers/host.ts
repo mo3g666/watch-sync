@@ -285,6 +285,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   const playerListener = listener();
   const timelineListener = listener();
   const favoriteListener = listener();
+  const selectListener = listener();
   // Lampa 4.56 (lampa.mx/app.min.js), filename$1(): 'file_view', with '_' + profile.id only when CUB sync is enabled.
   const filename = 'file_view';
   const components: Record<string, unknown> = {};
@@ -398,7 +399,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     ContentRows: {
       call(_screen?: string, _params?: unknown, _calls?: unknown): void {},
     },
-    Select: { show: (opts: SelectOptions) => { selectCalls.push(opts); } },
+    Select: { listener: selectListener, show: (opts: SelectOptions) => { selectCalls.push(opts); } },
     Input: {
       edit(opts: Record<string, any>, callback: (value: any) => void): void {
         inputCalls.push({ opts, callback });
@@ -423,7 +424,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   sandboxGlobals.window = sandboxGlobals;
   const host = {
     Lampa, $, storage, storageGet, storageSet, ajaxCalls, noty, pushed, playerPlayCalls, selectCalls,
-    inputCalls, timelineUpdateCalls, interactionLines, layerVisibleCalls, controllerToggles,
+    inputCalls, timelineUpdateCalls, interactionLines, layerVisibleCalls, controllerToggles, selectListener,
     favoriteReads, favoriteReadCalls,
     settingsComponents, settingsParams, sandboxGlobals, emitTimelineUpdate,
     onAjax: (opts: AjaxOptions): void => opts.success(null),
