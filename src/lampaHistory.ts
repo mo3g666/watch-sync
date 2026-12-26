@@ -169,7 +169,7 @@ export function buildFavoriteHistory(records: Array<RecordData | MirrorRecord>):
   return { cards, history };
 }
 
-function readFavorite(store: KeyValueStore): Record<string, any> | null {
+export function readFavorite(store: KeyValueStore): Record<string, any> | null {
   try {
     const raw = store.get<unknown>(FAVORITE_KEY, {});
     if (!isPlainObject(raw)) return null;
@@ -179,7 +179,7 @@ function readFavorite(store: KeyValueStore): Record<string, any> | null {
   }
 }
 
-function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): FavoriteCard {
+export function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): FavoriteCard {
   const merged = cloneValue(existing) as Record<string, any>;
   MANAGED_FIELDS.forEach((field) => {
     if (hasOwn(incoming as Record<string, unknown>, field)) merged[field] = incoming[field];
@@ -192,7 +192,7 @@ function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): Favor
   return merged as FavoriteCard;
 }
 
-function refreshFavorite(): void {
+export function refreshFavorite(): void {
   try {
     if (typeof Lampa === 'undefined' || !Lampa) return;
     const favoriteApi = Lampa.Favorite;
