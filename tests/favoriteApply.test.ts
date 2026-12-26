@@ -39,6 +39,7 @@ it('keeps movie cards without name in every favorite category and TV cards with 
     { key: '2', category: 'like', updatedAt: 31, device: 'd', card: { id: 2, title: 'Cartoon', source: 'tmdb' } },
     { key: '3', category: 'wath', updatedAt: 32, device: 'd', card: { id: 3, title: 'Movie later', source: 'tmdb' } },
     { key: '4', category: 'like', updatedAt: 33, device: 'd', card: { id: 4, title: 'Show', name: 'Show', original_name: 'Show', source: 'tmdb' } },
+    { key: '5', category: 'book', updatedAt: 34, device: 'd', card: { id: 5, title: 'Legacy movie', name: 'Legacy movie', source: 'tmdb' } },
   ];
   applyProfileFavorites(lampaStore(), records);
   const cards = host.storageGet<any>('favorite').card;
@@ -46,5 +47,23 @@ it('keeps movie cards without name in every favorite category and TV cards with 
   expect('name' in byId(1)).toBe(false);
   expect('name' in byId(2)).toBe(false);
   expect('name' in byId(3)).toBe(false);
+  expect('name' in byId(5)).toBe(false);
   expect(byId(4).name).toBe('Show');
+});
+
+it('refreshes an already open Favorites screen but not unrelated activities', () => {
+  const host = createHost();
+  const refresh = vi.fn();
+  (host.Lampa.Activity as any).active = () => ({ component: 'bookmarks', activity: { refresh } });
+  applyProfileFavorites(lampaStore(), [entry(1, 'like', 10)]);
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  refresh.mockClear();
+  (host.Lampa.Activity as any).active = () => ({ component: 'main', activity: { refresh } });
+  applyProfileFavorites(lampaStore(), [entry(2, 'like', 11)]);
+  expect(refresh).not.toHaveBeenCalled();
+
+  (host.Lampa.Activity as any).active = () => ({ component: 'favorite', activity: { refresh } });
+  applyProfileFavorites(lampaStore(), [entry(3, 'like', 12)]);
+  expect(refresh).toHaveBeenCalledTimes(1);
 });

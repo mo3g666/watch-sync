@@ -33,6 +33,14 @@ export function buildFavoriteState(oldFavorite: Record<string, any>, records: Fa
     if (!incoming[record.key]) {
       const card = { ...record.card } as FavoriteCard;
       if (!card.title && card.name) card.title = card.name;
+      const isTv = (typeof card.original_name === 'string' && card.original_name.trim().length > 0)
+        || (typeof card.first_air_date === 'string' && card.first_air_date.trim().length > 0)
+        || (typeof card.number_of_seasons === 'number' && card.number_of_seasons > 0);
+      if (!isTv) {
+        // Repair snapshots saved before movies were distinguished from TV.
+        delete card.name;
+        delete card.original_name;
+      }
       // Preserve id type for native arrays we do not manage.
       if (referenced[record.key] && existing[record.key]) card.id = existing[record.key].id;
       incoming[record.key] = existing[record.key] ? mergeCard(existing[record.key], card) : card;

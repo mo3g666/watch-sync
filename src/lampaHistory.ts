@@ -207,6 +207,15 @@ export function refreshFavorite(): void {
       // state:changed; a loud read makes the Activity stack reload the whole UI.
       favoriteApi.read(true);
     }
+    const activity = Lampa.Activity;
+    if (activity && typeof activity.active === 'function') {
+      const active = activity.active();
+      const component = active && active.component;
+      if (component === 'bookmarks' || component === 'favorite') {
+        const slide = active.activity;
+        if (slide && typeof slide.refresh === 'function') slide.refresh();
+      }
+    }
   } catch (error) {
     // A failing Lampa refresh must not break profile sync.
   }
