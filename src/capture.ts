@@ -5,10 +5,12 @@ import type { PlayMeta } from './metadata';
 import { MirrorStore } from './mirror';
 import { Outbox } from './outbox';
 import { isTimelineSuppressed } from './timelineGuard';
+import type { Deletions } from './deletions';
 import type { MirrorRecord, PluginConfig } from './types';
 
 export interface CaptureDeps {
   outbox: Outbox;
+  deletions: Deletions;
   mirrorFor: (profileId: string) => MirrorStore;
   getActiveProfileId: () => string;
   getDeviceId: () => string;
@@ -79,6 +81,7 @@ export class Capture {
     if (!key) return;
     try {
       const mirror = this.deps.mirrorFor(profileId);
+      this.deps.deletions.remove(profileId, key);
       const existing = mirror.get(key);
       if (!existing || !existing.completed) return;
       const season = meta.season > 0 ? meta.season : existing.season;
@@ -158,6 +161,7 @@ export class Capture {
     const profileId = this.deps.getActiveProfileId();
     if (typeof profileId !== 'string' || profileId.length === 0) return;
 
+    this.deps.deletions.remove(profileId, draft.key);
     this.deps.outbox.put(profileId, draft.key, draft);
     const mirrorRecord: MirrorRecord = {
       ...draft,

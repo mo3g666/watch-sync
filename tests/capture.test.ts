@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Capture } from '../src/capture';
 import { getConfig, KEYS, LIMITS } from '../src/config';
+import { Deletions } from '../src/deletions';
 import { MirrorStore } from '../src/mirror';
 import { Outbox } from '../src/outbox';
 import { lampaStore } from '../src/storage';
@@ -10,6 +11,7 @@ import { createHost } from './helpers/host';
 let host: ReturnType<typeof createHost>;
 let store: ReturnType<typeof lampaStore>;
 let outbox: Outbox;
+let deletions: Deletions;
 let mirror: MirrorStore;
 let capture: Capture;
 let queued: Array<{ profileId: string; key: string }>;
@@ -19,6 +21,7 @@ let changed: number;
 function makeCapture(): Capture {
   return new Capture({
     outbox,
+    deletions,
     mirrorFor: (profileId: string) => new MirrorStore(store, profileId),
     getActiveProfileId: () => 'p1',
     getDeviceId: () => 'dev1',
@@ -46,6 +49,7 @@ beforeEach(() => {
   host = createHost();
   store = lampaStore();
   outbox = new Outbox(store);
+  deletions = new Deletions(store);
   mirror = new MirrorStore(store, 'p1');
   queued = [];
   destroyed = 0;
@@ -154,6 +158,36 @@ describe('capture', () => {
     host.emitTimelineUpdate('h2', { time: 100, duration: 1000, updated: 3 });
     expect(mirror.get('tmdb_123')).toMatchObject({ episode: 6, time: 100, completed: false, pending: true });
     expect(mirror.get('tmdb_123')?.started).toBeUndefined();
+  });
+
+  it('clears a pending deletion when new progress is captured', () => {
+    capture.start();
+    deletions.add('p1', 'tmdb_123');
+    deletions.add('p1', 'other');
+    deletions.add('p2', 'tmdb_123');
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
+    expect(deletions.has('p1', 'other')).toBe(true);
+    expect(deletions.has('p2', 'tmdb_123')).toBe(true);
+  });
+
+  it('clears a pending deletion when the next episode of a completed series starts', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
+    deletions.add('p1', 'tmdb_123');
+
+    host.emitPlayer('start', {
+      card: { id: 123, title: 'BB', source: 'tmdb' },
+      season: 1,
+      episode: 6,
+      timeline: { hash: 'h2' },
+    });
+
+    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
+    expect(mirror.get('tmdb_123')).toMatchObject({ started: true, episode: 6 });
   });
 
   it('skips updates below the minimum watch time', () => {

@@ -130,7 +130,7 @@ function boot(): void {
   });
   const player = new PlayerController({ notify: userNotify, now: () => Date.now() });
   const capture = new Capture({
-    outbox, mirrorFor, getDeviceId, getConfig,
+    outbox, deletions, mirrorFor, getDeviceId, getConfig,
     getActiveProfileId: () => profiles.getActiveId(),
     onQueued: (profileId, key) => {
       if (currentAdapter && isEnabled(currentCfg)) sync.queueFlush(profileId, key);
