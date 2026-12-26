@@ -7,7 +7,7 @@ interface Message {
 
 const MESSAGES: Record<string, Message> = {
   'common.error': { ru: 'Ошибка', en: 'Error' },
-  'row.title': { ru: '🍿 ПРОДОЛЖИТЬ ПРОСМОТР', en: '🍿 CONTINUE WATCHING' },
+  'row.title': { ru: 'Продолжить просмотр', en: 'Continue watching' },
   'row.removed': { ru: 'Удалено из продолжения просмотра', en: 'Removed from continue watching' },
   'row.damaged': { ru: 'запись повреждена', en: 'record is damaged' },
   'profiles.defaultName': { ru: 'Основной', en: 'Main' },
