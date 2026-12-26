@@ -120,6 +120,14 @@ export class ContinueRow {
       results: cards,
       noimage: true,
       more: false,
+      cardClass: (element: unknown, params: unknown) => {
+        const card = new (Lampa as any).Card(element, params);
+        // Our row already shows the synced season/episode badge; Lampa's own
+        // card_episodes mark reads the native Timeline and can show a stale
+        // episode that conflicts with the synced record.
+        card.watched = function () {};
+        return card;
+      },
     }, {
       nomore: true,
       object: { source: 'tmdb' },

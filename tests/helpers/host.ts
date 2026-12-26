@@ -342,7 +342,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     onUp?: () => void;
     onToggle?: () => void;
     constructor(
-      readonly opts: { title?: string; results?: unknown[]; noimage?: boolean; more?: boolean },
+      readonly opts: { title?: string; results?: unknown[]; noimage?: boolean; more?: boolean; cardClass?: (element: unknown, params: unknown) => any },
       readonly options?: unknown,
     ) {
       interactionLines.push(this);

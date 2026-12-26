@@ -317,6 +317,20 @@ describe('ContinueRow', () => {
     expect(mainComp().active).toBe(1);
   });
 
+  it('suppresses Lampa episode marks on our row cards', () => {
+    records = [rec('first', { season: 2, episode: 8 })];
+    row.refresh();
+    const cardClass = (host.interactionLines[0].opts as any).cardClass;
+    expect(typeof cardClass).toBe('function');
+    let watchedCalls = 0;
+    (host.Lampa as any).Card = function (this: any) {
+      this.watched = () => { watchedCalls++; };
+    };
+    const card = cardClass({}, {});
+    card.watched();
+    expect(watchedCalls).toBe(0);
+  });
+
   it('defers rebuilding while the Lampa action menu is open and flushes after close', () => {
     records = [rec('first')];
     row.refresh();
