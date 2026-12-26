@@ -154,7 +154,11 @@ describe('ContinueRow', () => {
     expect(line.opts.results).toHaveLength(3);
     expect(line.opts.noimage).toBe(true);
     expect(line.opts.more).toBe(false);
-    expect(line.options).toEqual({ nomore: true, object: { source: 'tmdb' } });
+    expect(line.options).toEqual({
+      nomore: true,
+      object: { source: 'tmdb' },
+      cardClass: expect.any(Function),
+    });
     expect((line.opts.results as any[]).map((item) => item.lwsync)).toEqual([first, second, third]);
     expect(host.$('.lwsync-row').length).toBe(1);
     expect(mainComp().items[0]).toBe(line);
@@ -320,13 +324,13 @@ describe('ContinueRow', () => {
   it('suppresses Lampa episode marks on our row cards', () => {
     records = [rec('first', { season: 2, episode: 8 })];
     row.refresh();
-    const cardClass = (host.interactionLines[0].opts as any).cardClass;
-    expect(typeof cardClass).toBe('function');
+    const options = host.interactionLines[0].options as { cardClass?: (element: unknown, params: unknown) => any };
+    expect(typeof options.cardClass).toBe('function');
     let watchedCalls = 0;
     (host.Lampa as any).Card = function (this: any) {
       this.watched = () => { watchedCalls++; };
     };
-    const card = cardClass({}, {});
+    const card = options.cardClass!({}, {});
     card.watched();
     expect(watchedCalls).toBe(0);
   });

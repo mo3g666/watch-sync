@@ -120,6 +120,9 @@ export class ContinueRow {
       results: cards,
       noimage: true,
       more: false,
+    }, {
+      nomore: true,
+      object: { source: 'tmdb' },
       cardClass: (element: unknown, params: unknown) => {
         const card = new (Lampa as any).Card(element, params);
         // Our row already shows the synced season/episode badge; Lampa's own
@@ -128,9 +131,6 @@ export class ContinueRow {
         card.watched = function () {};
         return card;
       },
-    }, {
-      nomore: true,
-      object: { source: 'tmdb' },
     }) as LineLike;
 
     if (typeof line.create === 'function') line.create();
