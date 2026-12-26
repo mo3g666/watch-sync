@@ -26,7 +26,7 @@ export interface FavoriteCard {
   id: string | number;
   source: string;
   title: string;
-  name: string;
+  name?: string;
 }
 
 export interface FavoriteHistory {
@@ -107,12 +107,18 @@ function buildHistoryCard(record: Record<string, any>, id: string | number): Fav
   card.id = id;
   card.source = pickText([sourceCard.source, record.source]) || 'tmdb';
   card.title = title;
-  card.name = pickText([sourceCard.name]) || title;
 
   const season = Number(record.season);
   const episode = Number(record.episode);
   const isTv = !!sourceCard.original_name || season > 0 || episode > 0;
-  if (isTv) card.original_name = pickText([sourceCard.original_name]) || title;
+  if (isTv) {
+    card.name = pickText([sourceCard.name]) || title;
+    card.original_name = pickText([sourceCard.original_name]) || title;
+  } else {
+    // Lampa's "Favorites" folders classify cards with `name` as TV shows.
+    delete card.name;
+    delete card.original_name;
+  }
 
   const poster: unknown = card.poster_path;
   if (!isValidPoster(poster)) {
@@ -169,7 +175,7 @@ export function buildFavoriteHistory(records: Array<RecordData | MirrorRecord>):
   return { cards, history };
 }
 
-function readFavorite(store: KeyValueStore): Record<string, any> | null {
+export function readFavorite(store: KeyValueStore): Record<string, any> | null {
   try {
     const raw = store.get<unknown>(FAVORITE_KEY, {});
     if (!isPlainObject(raw)) return null;
@@ -179,7 +185,7 @@ function readFavorite(store: KeyValueStore): Record<string, any> | null {
   }
 }
 
-function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): FavoriteCard {
+export function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): FavoriteCard {
   const merged = cloneValue(existing) as Record<string, any>;
   MANAGED_FIELDS.forEach((field) => {
     if (hasOwn(incoming as Record<string, unknown>, field)) merged[field] = incoming[field];
@@ -192,7 +198,7 @@ function mergeCard(existing: Record<string, any>, incoming: FavoriteCard): Favor
   return merged as FavoriteCard;
 }
 
-function refreshFavorite(): void {
+export function refreshFavorite(): void {
   try {
     if (typeof Lampa === 'undefined' || !Lampa) return;
     const favoriteApi = Lampa.Favorite;
@@ -200,6 +206,15 @@ function refreshFavorite(): void {
       // Lampa 4.56: read(true) reloads favorite data from storage without emitting
       // state:changed; a loud read makes the Activity stack reload the whole UI.
       favoriteApi.read(true);
+    }
+    const activity = Lampa.Activity;
+    if (activity && typeof activity.active === 'function') {
+      const active = activity.active();
+      const component = active && active.component;
+      if (component === 'bookmarks' || component === 'favorite') {
+        const slide = active.activity;
+        if (slide && typeof slide.refresh === 'function') slide.refresh();
+      }
     }
   } catch (error) {
     // A failing Lampa refresh must not break profile sync.

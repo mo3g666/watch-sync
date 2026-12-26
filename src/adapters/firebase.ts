@@ -2,11 +2,13 @@ import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
 import { log } from '../log';
+import { favoriteFingerprint, isValidFavoriteCategory, isValidFavoriteData } from '../favoriteModel';
 import { normalizeCloudRecord, recordFingerprint } from '../metadata';
-import type { AdapterConfig, BackendState, Callback, CleanupGate, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
+import type { AdapterConfig, BackendState, Callback, CleanupGate, FavoriteData, FavoriteDraft, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 type Nodes<T> = Record<string, T | null>;
 type StoredRecord = Omit<RecordData, 'key'> & { key?: string | null };
+type StoredFavorite = Omit<FavoriteData, 'key' | 'category'> & { key?: string | null; category?: string | null };
 
 const invalidResponse = { status: 0, message: 'Invalid Firebase response' };
 const staleMutation = { status: 409, message: 'Stale Firebase mutation' };
@@ -57,9 +59,36 @@ function historyList(nodes: Nodes<StoredRecord> | null | undefined): RecordData[
   return records;
 }
 
+function favoriteRecord(category: string, key: string, raw: unknown): FavoriteData | null {
+  if (!pathId(key) || !isValidFavoriteCategory(category) || !dictionary(raw)) return null;
+  const parsed = { ...raw, key, category };
+  if (!isValidFavoriteData(parsed)) return null;
+  return { key, category, card: { ...parsed.card }, updatedAt: parsed.updatedAt, device: parsed.device };
+}
+
+function favoriteList(nodes: Nodes<Nodes<StoredFavorite>> | null | undefined): FavoriteData[] | null {
+  if (nodes === null) return [];
+  if (!dictionary(nodes)) return null;
+  const records: FavoriteData[] = [];
+  const categories = keys(nodes);
+  for (let i = 0; i < categories.length; i += 1) {
+    const category = categories[i];
+    const branch = nodes[category];
+    if (!isValidFavoriteCategory(category) || (branch !== null && !dictionary(branch))) return null;
+    const ids = keys(branch);
+    for (let j = 0; j < ids.length; j += 1) {
+      const record = favoriteRecord(category, ids[j], branch && branch[ids[j]]);
+      if (!record) return null;
+      records.push(record);
+    }
+  }
+  return records;
+}
+
 export class FirebaseAdapter implements StorageAdapter {
   readonly initialProfileId = 'main';
   readonly guardedHistory = true;
+  readonly guardedFavorites = true;
   private readonly base: string | null;
 
   constructor(config: AdapterConfig, private readonly http: typeof httpJson = httpJson, private readonly now: () => number = () => Date.now()) {
@@ -126,7 +155,10 @@ export class FirebaseAdapter implements StorageAdapter {
   deleteProfile(id: string, cb: Callback<void>): void {
     this.request('DELETE', ['history', id], err => {
       if (err) return cb(err);
-      this.request('DELETE', ['profiles', id], profileErr => cb(profileErr));
+      this.request('DELETE', ['favorites', id], favErr => {
+        if (favErr) return cb(favErr);
+        this.request('DELETE', ['profiles', id], profileErr => cb(profileErr));
+      });
     });
   }
 
@@ -242,6 +274,102 @@ export class FirebaseAdapter implements StorageAdapter {
     }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
   }
 
+  listFavorites(profileId: string, limit: number, cb: Callback<FavoriteData[]>): void {
+    this.request<Nodes<Nodes<StoredFavorite>> | null>('GET', ['favorites', profileId], (err, nodes) => {
+      if (err) return cb(err);
+      const records = favoriteList(nodes);
+      if (!records) return cb(invalidResponse);
+      cb(null, records.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit));
+    });
+  }
+
+  putFavorite(profileId: string, category: string, key: string, draft: FavoriteDraft, cb: Callback<FavoriteData>, guard?: HistoryMutation): void {
+    if (!isValidFavoriteCategory(category) || String(draft.card.id) !== key) return cb(staleMutation);
+    const path = ['favorites', profileId, category, key];
+    const data = { ...draft, updatedAt: { '.sv': 'timestamp' } };
+    const accept = (saved: unknown): void => {
+      const parsed = favoriteRecord(category, key, saved);
+      if (parsed) return cb(null, parsed);
+      if (guard && !guard.current()) return cb(staleMutation);
+      this.request('GET', path, (readErr, raw) => {
+        if (readErr) return cb(readErr);
+        const confirmed = favoriteRecord(category, key, raw);
+        if (!confirmed) return cb(invalidResponse);
+        cb(null, confirmed);
+      });
+    };
+    if (!guard) {
+      this.request<StoredFavorite | null>('PUT', path, (err, saved) => {
+        if (err) return cb(err);
+        accept(saved);
+      }, '', data);
+      return;
+    }
+    if (!guard.current()) return cb(staleMutation);
+    this.checkProfile(profileId, guard, checkErr => {
+      if (checkErr) return cb(checkErr);
+      if (!guard.current()) return cb(staleMutation);
+      let etag: string | null = null;
+      this.request<unknown>('GET', path, (readErr, raw) => {
+        if (readErr) return cb(readErr);
+        const current = raw === null ? null : favoriteRecord(category, key, raw);
+        if (raw !== null && !current) return cb(invalidResponse);
+        const tag = raw === null ? null : etag;
+        const version = JSON.stringify([current ? favoriteFingerprint(current) : null, tag]);
+        const decision = guard.preparePut ? guard.preparePut(version, favoriteFingerprint(draft)) : 'send';
+        if (decision === 'blocked') return cb(staleMutation);
+        if (decision === 'applied' || decision === 'superseded') {
+          if (!current) return cb(staleMutation);
+          if (decision === 'applied') guard.applied();
+          return cb(null, current);
+        }
+        if (!guard.current()) return cb(staleMutation);
+        const headers = tag ? { 'If-Match': tag } : (raw === null ? { 'If-Match': 'null_etag' } : undefined);
+        this.request<unknown>('PUT', path, (err, saved) => {
+          if (err) {
+            if (err.status !== 412) return cb(err);
+            return this.request<unknown>('GET', path, (freshErr, fresh) => {
+              if (freshErr) return cb(freshErr);
+              const confirmed = fresh === null ? null : favoriteRecord(category, key, fresh);
+              if (!confirmed) return cb(staleMutation);
+              cb(null, confirmed);
+            });
+          }
+          guard.applied();
+          accept(saved);
+        }, '', data, headers, undefined, true);
+      }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
+    });
+  }
+
+  deleteFavorite(profileId: string, category: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void {
+    if (!isValidFavoriteCategory(category)) return cb(staleMutation);
+    const path = ['favorites', profileId, category, key];
+    const done: Callback<void> = err => cb(err?.status === 404 ? null : err);
+    if (!guard) {
+      this.request('DELETE', path, done);
+      return;
+    }
+    if (!guard.current()) return cb(staleMutation);
+    let etag: string | null = null;
+    this.request<unknown>('GET', path, (readErr, raw) => {
+      if (readErr) return cb(readErr);
+      const current = raw === null ? null : favoriteRecord(category, key, raw);
+      if (raw !== null && !current) return cb(invalidResponse);
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        if (!guard.current()) return cb(staleMutation);
+        if (!current) return cb(null);
+        const decision = guard.prepareDelete
+          ? guard.prepareDelete(JSON.stringify([current, etag]))
+          : 'send';
+        if (decision === 'superseded') return cb(null);
+        if (decision !== 'send' || !guard.current()) return cb(staleMutation);
+        this.request('DELETE', path, done, '', undefined, etag ? { 'If-Match': etag } : undefined, undefined, true);
+      });
+    }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
+  }
+
   cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void {
     const cutoff = this.now() - LIMITS.COMPLETED_RETENTION_MS;
     const guard: CleanupGate = gate || ((_candidate, run, done) => run(() => true, done));
@@ -284,7 +412,14 @@ export class FirebaseAdapter implements StorageAdapter {
             }, next);
           }, nextProfile);
         });
-      }, cb);
+      }, (cleanupErr) => {
+        if (cleanupErr) return cb(cleanupErr);
+        this.request<Nodes<true> | null>('GET', ['favorites'], (favErr, favNodes) => {
+          if (favErr) return cb(null);
+          const favIds = keys(favNodes).filter(id => validProfileIds.indexOf(id) === -1);
+          inOrder(favIds, (id, next) => this.request('DELETE', ['favorites', id], deleteErr => next(deleteErr?.status === 404 ? null : deleteErr)), cb);
+        }, '?shallow=true');
+      });
     }, '?shallow=true');
   }
 

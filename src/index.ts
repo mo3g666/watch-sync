@@ -3,7 +3,11 @@ import { Capture } from './capture';
 import { getConfig, isEnabled, KEYS } from './config';
 import { Deletions } from './deletions';
 import { Environment } from './environment';
+import { hookFavoriteCategories, hookFavoriteMenu } from './favoriteEvents';
+import { favoriteCardFromEvent } from './favoriteModel';
 import { hookFavoriteRemove } from './favoriteRemove';
+import { scopedFavoriteStore } from './favoriteStore';
+import { FavoritesSync } from './favoriteSync';
 import { applyHeadUi } from './headUi';
 import { httpJson } from './http';
 import { t } from './i18n';
@@ -75,6 +79,7 @@ function boot(): void {
   function localKey(key: string, scope: string): string {
     return key === KEYS.ACTIVE_PROFILE || key === KEYS.OUTBOX || key === profileIndex
       || key.indexOf(KEYS.MIRROR_PREFIX) === 0 || key.indexOf(KEYS.SNAPSHOT_PREFIX) === 0 || key.indexOf(historyReadyPrefix) === 0
+      || key.indexOf('lws_fav_') === 0
       || key.indexOf(PUT_ACK_PREFIX) === 0 || key.indexOf(PUT_ATTEMPT_PREFIX) === 0 ? connectionStorageKey(scope, key) : key;
   }
   function scopedStore(scope: () => string): KeyValueStore {
@@ -115,6 +120,7 @@ function boot(): void {
   const adapter: StorageAdapter = {
     get initialProfileId() { return binding?.adapter?.initialProfileId || 'main'; },
     get guardedHistory() { return binding?.adapter?.guardedHistory; },
+    get guardedFavorites() { return binding?.adapter?.guardedFavorites; },
     get emptyHistoryAuthoritative() { return binding?.adapter?.emptyHistoryAuthoritative; },
     getState(cb) { withConnection(cb, (connection, done) => connection.getState(done)); },
     createInitialProfile(profile, cb) {
@@ -130,6 +136,13 @@ function boot(): void {
     },
     deleteRecord(id, key, cb, guard) {
       withConnection(cb, (connection, done) => connection.deleteRecord(id, key, done, guard), !!guard);
+    },
+    listFavorites(id, limit, cb) { withConnection(cb, (connection, done) => connection.listFavorites(id, limit, done)); },
+    putFavorite(id, category, key, draft, cb, guard) {
+      withConnection(cb, (connection, done) => connection.putFavorite(id, category, key, draft, done, guard), !!guard);
+    },
+    deleteFavorite(id, category, key, cb, guard) {
+      withConnection(cb, (connection, done) => connection.deleteFavorite(id, category, key, done, guard), !!guard);
     },
     cleanup(ids, cb, gate) { withConnection(cb, (connection, done) => connection.cleanup(ids, done, gate)); },
     ping(cb) { withConnection(cb, (connection, done) => connection.ping(done)); },
@@ -172,6 +185,7 @@ function boot(): void {
     return id;
   }
 
+  let favorites: FavoritesSync | null = null;
   const sync = new SyncEngine({
     adapter, profiles, outbox, deletions, store, mirrorFor, getConfig: () => currentCfg, isPlayerOpen,
     canReplay: id => typeof readMap<number>(store, profileIndex)[id] === 'number',
@@ -182,9 +196,13 @@ function boot(): void {
     onHistoryLoaded: id => {
       const incarnation = readMap<number>(store, profileIndex)[id];
       if (typeof incarnation === 'number') store.set(historyReadyPrefix + id, incarnation);
+      if (favorites) favorites.refresh(true);
     },
     revokePublish: id => { store.remove(historyReadyPrefix + id); },
-    onProfileCleaned: id => store.remove(historyReadyPrefix + id),
+    onProfileCleaned: id => {
+      store.remove(historyReadyPrefix + id);
+      if (favorites) favorites.cleanupLocalProfile(id);
+    },
     getSpace: () => space,
     getIncarnation: (scope, id) => readMap<number>(nativeStore, localKey(profileIndex, scope))[id],
     outboxForSpace: scope => new Outbox(scopedStore(() => scope)),
@@ -192,10 +210,21 @@ function boot(): void {
     onProfileFallback: (deletedId, activeId) => {
       if (getConfig().debug) log(t('log.profileFallback'), deletedId, activeId);
     },
-    onChange: () => { row.refresh(); panel.refresh(); },
-    onProfileSwitched: () => { capture.invalidate(); row.forceUpdate(); panel.refresh(); },
+    onChange: () => { row.refresh(); panel.refresh(); if (favorites) favorites.refresh(); },
+    onProfileSwitched: () => { capture.invalidate(); row.forceUpdate(); panel.refresh(); if (favorites) favorites.refresh(true); },
     onRecordRemoved: key => capture.invalidateRecord(key),
     onPlayerDestroyedRefresh: () => sync.refresh(true),
+  });
+  favorites = new FavoritesSync({
+    adapter, profiles, store,
+    getConfig: () => currentCfg,
+    getSpace: () => space,
+    favoriteOutboxForSpace: scope => new Outbox(scopedFavoriteStore(scopedStore(() => scope))),
+    favoriteDeletionsForSpace: scope => new Deletions(scopedFavoriteStore(scopedStore(() => scope))),
+    getDeviceId,
+    isSelectOpen: menuOpen,
+    notify: syncNotify,
+    onChange: () => { row.refresh(); panel.refresh(); },
   });
   const player = new PlayerController({ notify: userNotify, now: () => Date.now() });
   const capture = new Capture({
@@ -312,6 +341,7 @@ function boot(): void {
   function stopConnection(): void {
     connectionEpoch += 1;
     sync.stop();
+    if (favorites) favorites.stop();
     capture.invalidate();
     row.remove();
   }
@@ -335,14 +365,20 @@ function boot(): void {
       userNotify(t('sync.configurePrompt'));
     }
     sync.applyConfig();
+    if (favorites) favorites.applyConfig();
     applyHeadUi(next);
     panel.refresh();
     row.refresh();
   }
 
   environment.setActive(isEnabled(currentCfg));
-  if (initializeConnection()) sync.start();
-  else sync.stop();
+  if (initializeConnection()) {
+    sync.start();
+    if (favorites) favorites.start();
+  } else {
+    sync.stop();
+    if (favorites) favorites.stop();
+  }
   capture.start();
   player.hookPlayer();
   hookFavoriteRemove((record, profileId, card) => {
@@ -354,6 +390,17 @@ function boot(): void {
     }
     sync.removeActiveRecord(action.key, action.profileId, action.space);
   });
+  hookFavoriteCategories((category, card, action) => {
+    if (!favorites) return;
+    const activeId = profiles.getActiveId();
+    if (!activeId || !isEnabled(currentCfg) || !binding || !binding.adapter) return;
+    if (space !== connectionFingerprint(currentCfg)) return;
+    const snapshot = favoriteCardFromEvent(card);
+    if (!snapshot) return;
+    if (action === 'add') favorites.addFavorite(activeId, category, snapshot, space);
+    else favorites.removeFavorite(activeId, category, snapshot, space);
+  });
+  hookFavoriteMenu(() => { if (favorites) favorites.flushProjection(); });
   bindMenuClose();
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {

@@ -26,6 +26,7 @@ describe('config', () => {
       THROTTLE_MS: 2000,
       REQUEST_TIMEOUT_MS: 15000,
       HISTORY_LIMIT: 50,
+      FAVORITES_LIMIT: 200,
       MIRROR_LIMIT: 50,
       ROW_LIMIT: 4,
       MIN_TIME: 30,
@@ -50,6 +51,7 @@ describe('config', () => {
       DELETES: 'lws_deletes',
       MIRROR_PREFIX: 'lws_mirror_',
       SNAPSHOT_PREFIX: 'lws_snap_',
+      FAVORITE_INIT_PREFIX: 'lws_fav_initialized_',
     });
   });
 

@@ -1,8 +1,9 @@
 import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
+import { favoriteFingerprint, isValidFavoriteCategory, isValidFavoriteData } from '../favoriteModel';
 import { normalizeCloudRecord, recordFingerprint } from '../metadata';
-import type { AdapterConfig, BackendState, Callback, CleanupGate, CompactCard, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
+import type { AdapterConfig, BackendState, Callback, CleanupGate, CompactCard, FavoriteData, FavoriteDraft, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 interface PocketBaseList<T> {
   items: T[];
@@ -67,6 +68,43 @@ interface PocketBaseHistoryPayload {
 const SETTINGS_ID = 'lwssyncsettings';
 const PROFILE_PAGE_SIZE = 200;
 const HISTORY_PAGE_SIZE = 500;
+const FAVORITE_PAGE_SIZE = 500;
+interface PocketBaseFavorite {
+  id: string;
+  profile: string;
+  category: string;
+  content_key: string;
+  card: CompactCard;
+  device: string;
+  created: string;
+  updated: string;
+}
+
+interface PocketBaseFavoritePayload {
+  profile: string;
+  category: string;
+  content_key: string;
+  card: CompactCard;
+  device: string;
+}
+
+function favoriteFromRecord(record: PocketBaseFavorite, profileId?: string, category?: string, key?: string): FavoriteData | null {
+  if (!validId(record.id) || !validId(record.profile) || (profileId !== undefined && record.profile !== profileId)) return null;
+  if (!isValidFavoriteCategory(record.category) || (category !== undefined && record.category !== category)) return null;
+  if (typeof record.content_key !== 'string' || !record.content_key.trim() || (key !== undefined && record.content_key !== key)) return null;
+  if (typeof record.device !== 'string') return null;
+  const updatedAt = pocketDate(record.updated);
+  if (!isFinite(updatedAt)) return null;
+  const data: FavoriteData = {
+    key: record.content_key,
+    category: record.category,
+    card: record.card && typeof record.card === 'object' && !Array.isArray(record.card) ? { ...record.card } : record.card,
+    updatedAt,
+    device: record.device,
+  };
+  return isValidFavoriteData(data) ? data : null;
+}
+
 const invalidResponse = { status: 0, message: 'Invalid PocketBase response' };
 const staleMutation = { status: 409, message: 'Stale PocketBase mutation' };
 
@@ -188,9 +226,28 @@ function historyPayload(profileId: string, key: string, record: RecordDraft): Po
   };
 }
 
+function favoriteFilter(profileId: string, category: string, key?: string): string {
+  const profile = escapeFilterValue(profileId);
+  const cat = escapeFilterValue(category);
+  const base = "(profile='" + profile + "'";
+  if (key === undefined) return base + " && category='" + cat + "')";
+  return base + " && content_key='" + escapeFilterValue(key) + "' && category='" + cat + "')";
+}
+
+function favoritePayload(profileId: string, category: string, key: string, draft: FavoriteDraft): PocketBaseFavoritePayload {
+  return {
+    profile: profileId,
+    category,
+    content_key: key,
+    card: draft.card,
+    device: draft.device,
+  };
+}
+
 export class PocketBaseAdapter implements StorageAdapter {
   readonly initialProfileId = 'lwsdefault00001';
   readonly guardedHistory = true;
+  readonly guardedFavorites = true;
   readonly emptyHistoryAuthoritative = false;
   private readonly base: string;
   private readonly key: string;
@@ -459,6 +516,146 @@ export class PocketBaseAdapter implements StorageAdapter {
     });
   }
 
+  listFavorites(profileId: string, limit: number, cb: Callback<FavoriteData[]>): void {
+    // Listing all profile favorites uses a profile-only filter; category filter is added per find.
+    const listFilter = encodeSegment("(profile='" + escapeFilterValue(profileId) + "')");
+    if (listFilter === null) return cb({ status: 0, message: 'Invalid PocketBase path' });
+    const path = 'sync_favorites/records?filter=' + listFilter + '&sort=-updated&perPage=' + limit;
+    this.request<PocketBaseList<PocketBaseFavorite>>('GET', path, (err, list) => {
+      if (err) return cb(err);
+      if (!validPage(list, 1, limit)) return cb(invalidResponse);
+      const ids: Record<string, boolean> = Object.create(null);
+      const keys: Record<string, boolean> = Object.create(null);
+      const records: FavoriteData[] = [];
+      for (let i = 0; i < list.items.length; i += 1) {
+        const item = list.items[i];
+        const record = item ? favoriteFromRecord(item, profileId) : null;
+        if (!item || !record) return cb(invalidResponse);
+        const token = JSON.stringify([item.profile, item.category, item.content_key]);
+        if (ids[item.id] || keys[token]) return cb(invalidResponse);
+        ids[item.id] = keys[token] = true;
+        records.push(record);
+      }
+      cb(null, records.sort((a, b) => b.updatedAt - a.updatedAt));
+    });
+  }
+
+  private findFavorite(profileId: string, category: string, key: string, cb: Callback<PocketBaseFavorite | null>): void {
+    const filter = encodeSegment(favoriteFilter(profileId, category, key));
+    if (filter === null) return cb({ status: 0, message: 'Invalid PocketBase path' });
+    const path = 'sync_favorites/records?filter=' + filter + '&perPage=1';
+    this.request<PocketBaseList<PocketBaseFavorite>>('GET', path, (err, list) => {
+      if (err) return cb(err);
+      if (!validPage(list, 1, 1) || list.totalItems > 1) return cb(invalidResponse);
+      if (list.items.length === 0) return cb(null, null);
+      const item = list.items[0];
+      if (!item || !favoriteFromRecord(item, profileId, category, key)) return cb(invalidResponse);
+      cb(null, item);
+    });
+  }
+
+  private patchFavorite(recordId: string, payload: PocketBaseFavoritePayload, cb: Callback<FavoriteData>, guard?: HistoryMutation): void {
+    if (guard && !guard.current()) return cb(staleMutation);
+    this.request<PocketBaseFavorite>('PATCH', 'sync_favorites/records/' + encodeSegment(recordId), (err, saved) => {
+      if (err) return cb(err);
+      if (guard) guard.applied();
+      if (!saved || saved.id !== recordId) return cb(invalidResponse);
+      const parsed = favoriteFromRecord(saved, payload.profile, payload.category, payload.content_key);
+      if (!parsed) return cb(invalidResponse);
+      cb(null, parsed);
+    }, payload, !!guard);
+  }
+
+  putFavorite(profileId: string, category: string, key: string, draft: FavoriteDraft, cb: Callback<FavoriteData>, guard?: HistoryMutation): void {
+    if (!isValidFavoriteCategory(category) || String(draft.card.id) !== key) return cb(staleMutation);
+    const payload = favoritePayload(profileId, category, key, draft);
+    if (guard && !guard.current()) return cb(staleMutation);
+    const sent = favoriteFingerprint(draft);
+    const decide = (existing: PocketBaseFavorite | null, decideThen: (decision: 'send' | 'applied' | 'superseded' | 'blocked') => void): void => {
+      if (!guard) return decideThen('send');
+      const current = existing ? favoriteFromRecord(existing, profileId, category, key) : null;
+      if (existing && !current) return cb(invalidResponse);
+      const version = existing && current ? JSON.stringify([existing.id, existing.updated, favoriteFingerprint(current)]) : 'absent';
+      let decision: 'send' | 'applied' | 'superseded' | 'blocked' = 'send';
+      try { decision = guard.preparePut ? guard.preparePut(version, sent) : 'send'; }
+      catch { decision = 'blocked'; }
+      decideThen(decision);
+    };
+    const finishDecision = (existing: PocketBaseFavorite | null, decision: 'send' | 'applied' | 'superseded' | 'blocked', done: () => void): void => {
+      if (decision === 'blocked') return cb(staleMutation);
+      if (decision === 'applied' || decision === 'superseded') {
+        const current = existing ? favoriteFromRecord(existing, profileId, category, key) : null;
+        if (!current) return cb(staleMutation);
+        if (decision === 'applied' && guard) guard.applied();
+        return cb(null, current);
+      }
+      done();
+    };
+    this.findFavorite(profileId, category, key, (err, found) => {
+      if (err) return cb(err);
+      const existing = found || null;
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        decide(existing, decision => finishDecision(existing, decision, () => {
+          if (guard && !guard.current()) return cb(staleMutation);
+          if (existing) return this.patchFavorite(existing.id, payload, cb, guard);
+          this.request<PocketBaseFavorite>('POST', 'sync_favorites/records', (postErr, saved) => {
+            if (!postErr) {
+              if (guard) guard.applied();
+              const parsed = saved ? favoriteFromRecord(saved, profileId, category, key) : null;
+              if (!parsed) return cb(invalidResponse);
+              return cb(null, parsed);
+            }
+            if (postErr.status !== 400) return cb(postErr);
+            if (guard && !guard.current()) return cb(staleMutation);
+            this.findFavorite(profileId, category, key, (retryErr, raced) => {
+              if (retryErr) return cb(retryErr);
+              if (!raced) return cb(postErr);
+              decide(raced, raceDecision => finishDecision(raced, raceDecision, () => {
+                if (guard && !guard.current()) return cb(staleMutation);
+                this.patchFavorite(raced.id, payload, cb, guard);
+              }));
+            });
+          }, payload, !!guard);
+        }));
+      });
+    });
+  }
+
+  deleteFavorite(profileId: string, category: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void {
+    if (!isValidFavoriteCategory(category)) return cb(staleMutation);
+    if (guard && !guard.current()) return cb(staleMutation);
+    this.findFavorite(profileId, category, key, (err, existing) => {
+      if (err) return cb(err);
+      if (!existing) {
+        if (!guard) return cb(null);
+        return this.checkProfile(profileId, guard, profileErr => cb(profileErr));
+      }
+      const path = 'sync_favorites/records/' + encodeSegment(existing.id);
+      const remove = (): void => this.request<unknown>('DELETE', path, deleteErr => {
+        cb(deleteErr?.status === 404 ? null : deleteErr);
+      }, undefined, !!guard);
+      if (!guard) return remove();
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        if (!guard.current()) return cb(staleMutation);
+        this.request<PocketBaseFavorite>('GET', path, (readErr, fresh) => {
+          if (readErr) return cb(readErr);
+          if (!guard.current()) return cb(staleMutation);
+          if (!fresh || fresh.id !== existing.id) return cb(invalidResponse);
+          const current = favoriteFromRecord(fresh, profileId, category, key);
+          if (!current) return cb(invalidResponse);
+          const decision = guard.prepareDelete
+            ? guard.prepareDelete(JSON.stringify([fresh.id, fresh.updated, favoriteFingerprint(current)]))
+            : 'send';
+          if (decision === 'superseded') return cb(null);
+          if (decision !== 'send' || !guard.current()) return cb(staleMutation);
+          remove();
+        });
+      });
+    });
+  }
+
   cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void {
     const cutoff = this.now() - LIMITS.COMPLETED_RETENTION_MS;
     const toDelete: PocketBaseHistory[] = [];
@@ -504,6 +701,31 @@ export class PocketBaseAdapter implements StorageAdapter {
               removeIfUnchanged();
             });
           }, next);
+        }, (historyErr) => {
+          if (historyErr) return cb(historyErr);
+          this.cleanupFavorites(validProfileIds, cb);
+        });
+      });
+    };
+    loadPage(1);
+  }
+
+  private cleanupFavorites(validProfileIds: string[], cb: Callback<void>): void {
+    const toDelete: PocketBaseFavorite[] = [];
+    let total: number | undefined;
+    const loadPage = (page: number): void => {
+      const path = 'sync_favorites/records?perPage=' + FAVORITE_PAGE_SIZE + '&page=' + page;
+      this.request<PocketBaseList<PocketBaseFavorite>>('GET', path, (err, list) => {
+        if (err) return cb(null);
+        if (!validPage(list, page, FAVORITE_PAGE_SIZE, total)) return cb(invalidResponse);
+        total = list.totalItems;
+        list.items.forEach(item => {
+          if (item && typeof item.profile === 'string' && validProfileIds.indexOf(item.profile) === -1) toDelete.push(item);
+        });
+        if (page < list.totalPages) return loadPage(page + 1);
+        inOrder(toDelete, (item, next) => {
+          const path = 'sync_favorites/records/' + encodeSegment(item.id);
+          this.request('DELETE', path, deleteErr => next(deleteErr?.status === 404 ? null : deleteErr));
         }, cb);
       });
     };

@@ -7,7 +7,7 @@ import { ProfileManager } from '../src/profiles';
 import { lampaStore } from '../src/storage';
 import { createHost } from './helpers/host';
 import type { httpJson, HttpRequestOptions } from '../src/http';
-import type { BackendId, BackendState, Callback, HttpError, RecordData, RecordDraft } from '../src/types';
+import type { BackendId, BackendState, Callback, FavoriteData, HttpError, RecordData, RecordDraft } from '../src/types';
 import { call, runAdapterContract, runAdapterErrorContract } from './helpers/adapterContract';
 
 const config = { url: 'https://fb.test', key: 'sec' };
@@ -133,6 +133,15 @@ describe('Firebase REST adapter', () => {
     await expect(call<void>(cb => manager.rename('main', 'Stale', cb))).rejects.toMatchObject({ status: 409 });
     expect(profiles.main).toMatchObject({ name: 'Restored', createdAt: 2 });
   });
+  it('rejects a malformed favorites response instead of treating it as empty', async () => {
+    const { adapter } = makeFresh({ tree: { favorites: { main: { book: { 42: { key: '42', category: 'book', updatedAt: 10, device: 'd1', card: { id: '42', source: 'tmdb', title: 'A' } } } } } } });
+    expect(await call<FavoriteData[]>(cb => adapter.listFavorites('main', 200, cb))).toHaveLength(1);
+    const broken = makeFresh({ tree: { favorites: { main: { book: { 42: { key: '42', category: 'book', updatedAt: 'bad', device: 'd1', card: { id: '42', source: 'tmdb', title: 'A' } } } } } } });
+    await expect(call<FavoriteData[]>(cb => broken.adapter.listFavorites('main', 200, cb))).rejects.toMatchObject({ status: 0 });
+    const wrongKey = makeFresh({ tree: { favorites: { main: { book: { 43: { key: '43', category: 'book', updatedAt: 10, device: 'd1', card: { id: '42', source: 'tmdb', title: 'A' } } } } } } });
+    await expect(call<FavoriteData[]>(cb => wrongKey.adapter.listFavorites('main', 200, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
   it('strips local flags and untrusted nested card fields from cloud DTOs', async () => {
     const tree = { history: { main: { tmdb_1: {
       ...draft, updatedAt: 123, started: true, pending: true,
@@ -234,6 +243,7 @@ describe('Firebase REST adapter', () => {
       ['GET', '/lampa_sync/sec/history/other/expired.json'],
       ['DELETE', '/lampa_sync/sec/history/other/expired.json'],
       ['GET', '/lampa_sync/sec/history/absent.json'],
+      ['GET', '/lampa_sync/sec/favorites.json?shallow=true'],
     ]);
     expect((await call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).map(r => r.key)).toEqual(['fresh', 'edge', 'inProgress']);
     expect(await call<RecordData[]>(cb => adapter.listHistory('other', 50, cb))).toEqual([]);
