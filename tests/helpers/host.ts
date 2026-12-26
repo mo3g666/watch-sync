@@ -385,6 +385,9 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
       },
     },
     Noty: { show: (msg: string) => { noty.push(msg); } },
+    ContentRows: {
+      call(_screen?: string, _params?: unknown, _calls?: unknown): void {},
+    },
     Select: { show: (opts: SelectOptions) => { selectCalls.push(opts); } },
     Input: {
       edit(opts: Record<string, any>, callback: (value: any) => void): void {
@@ -406,7 +409,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     Controller: { toggle(name: string): void { controllerToggles.push(name); } },
   };
 
-  const sandboxGlobals = { Lampa, $, console, setTimeout, clearTimeout, setInterval, clearInterval, appready: appReady, window: {} };
+  const sandboxGlobals = { Lampa, $, console, setTimeout, clearTimeout, setInterval, clearInterval, appready: appReady, window: {}, lampa_settings: { account_sync: true } };
   sandboxGlobals.window = sandboxGlobals;
   const host = {
     Lampa, $, storage, storageGet, storageSet, ajaxCalls, noty, pushed, playerPlayCalls, selectCalls,
