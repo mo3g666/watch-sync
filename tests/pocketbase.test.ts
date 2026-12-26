@@ -552,6 +552,37 @@ describe('PocketBase REST adapter', () => {
     }
   });
 
+  it('treats a 404 on DELETE as already deleted', async () => {
+    const { adapter, http, db } = makeFake();
+    const profileId = adapter.initialProfileId;
+    db.sync_history.push({
+      id: 'h00000000000001',
+      created: new Date(10000).toISOString(),
+      updated: new Date(10000).toISOString(),
+      ...historyRow(profileId, draft.key),
+    });
+    const raceHttp: typeof httpJson = <T>(opts: HttpRequestOptions, cb: Callback<T>) => {
+      if (opts.method === 'DELETE') {
+        cb({ status: 404, message: 'HTTP 404' });
+        return;
+      }
+      http(opts, cb);
+    };
+    const raceAdapter = new PocketBaseAdapter(config, raceHttp, () => 10000);
+    await expect(call<void>(cb => raceAdapter.deleteRecord(profileId, draft.key, cb))).resolves.toBeUndefined();
+  });
+
+  it('reports malformed list responses as errors instead of an empty history', async () => {
+    const http: typeof httpJson = <T>(_opts: HttpRequestOptions, cb: Callback<T>) => {
+      cb(null, {} as T);
+    };
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb)))
+      .rejects.toMatchObject({ status: 0, message: 'Invalid PocketBase response' });
+    await expect(call<void>(cb => adapter.deleteRecord('main', draft.key, cb)))
+      .rejects.toMatchObject({ status: 0, message: 'Invalid PocketBase response' });
+  });
+
   it('deletes profiles through the profiles endpoint', async () => {
     const { adapter, requests } = makeFake();
     const profile: Profile = { id: 'lwsdefault00001', name: 'A', avatar: 'a1', createdAt: 1 };

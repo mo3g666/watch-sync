@@ -1,14 +1,22 @@
 import type { MirrorRecord } from './types';
 
-export type RemoveHandler = (record: MirrorRecord) => void;
+export type RemoveHandler = (record: MirrorRecord, profileId: string) => void;
 
-function recordFromCard(card: unknown): MirrorRecord | null {
+interface CardRemoval {
+  record: MirrorRecord;
+  profileId: string;
+}
+
+function removalFromCard(card: unknown): CardRemoval | null {
   if (!card || typeof card !== 'object') return null;
-  const lwsync = (card as Record<string, unknown>).lwsync;
+  const source = card as Record<string, unknown>;
+  const profileId = source.lwsyncProfileId;
+  if (typeof profileId !== 'string' || profileId.length === 0) return null;
+  const lwsync = source.lwsync;
   if (!lwsync || typeof lwsync !== 'object') return null;
   const key = (lwsync as Record<string, unknown>).key;
   if (typeof key !== 'string' || key.length === 0) return null;
-  return lwsync as MirrorRecord;
+  return { record: lwsync as MirrorRecord, profileId };
 }
 
 export function hookFavoriteRemove(onRemove: RemoveHandler): void {
@@ -20,8 +28,8 @@ export function hookFavoriteRemove(onRemove: RemoveHandler): void {
       if (!event || typeof event !== 'object') return;
       if (event.where !== 'history') return;
       if (event.method && event.method !== 'id') return;
-      const record = recordFromCard(event.card);
-      if (record) onRemove(record);
+      const removal = removalFromCard(event.card);
+      if (removal) onRemove(removal.record, removal.profileId);
     });
     return;
   }
@@ -31,7 +39,7 @@ export function hookFavoriteRemove(onRemove: RemoveHandler): void {
     if (!event || typeof event !== 'object') return;
     if (event.target !== 'favorite') return;
     if (event.method !== 'remove' || event.type !== 'history') return;
-    const record = recordFromCard(event.card);
-    if (record) onRemove(record);
+    const removal = removalFromCard(event.card);
+    if (removal) onRemove(removal.record, removal.profileId);
   });
 }

@@ -267,7 +267,7 @@ describe('reconcileCloudRecords', () => {
     const { mirror, outbox, profileId } = setup;
     mirror.put(rec('fresh', 500));
     mirror.put(rec('stale', 100));
-    mirror.put({ ...rec('pendingLocal', 100), pending: true });
+    mirror.put({ ...rec('pendingLocal', 100), pending: true, started: true });
     mirror.put(rec('queued', 100));
     const { updatedAt, ...queuedDraft } = rec('queued', 100);
     outbox.put(profileId, 'queued', queuedDraft);
@@ -286,10 +286,24 @@ describe('reconcileCloudRecords', () => {
   it('removes all non-protected records when cloud returns an empty list', () => {
     const { mirror, outbox, profileId } = reconcileSetup();
     mirror.put(rec('stale', 100));
-    mirror.put({ ...rec('pendingLocal', 100), pending: true });
+    mirror.put({ ...rec('pendingLocal', 100), pending: true, started: true });
 
     expect(reconcileCloudRecords([], { profileId, mirror, outbox }).removedKeys).toEqual(['stale']);
     expect(Object.keys(mirror.all())).toEqual(['pendingLocal']);
+  });
+
+  it('removes orphaned pending records and honors isProtected', () => {
+    const { mirror, outbox, profileId } = reconcileSetup();
+    mirror.put({ ...rec('orphanPending', 100), pending: true });
+    mirror.put(rec('protected', 100));
+
+    const result = reconcileCloudRecords([], {
+      profileId, mirror, outbox,
+      isProtected: (_id, key) => key === 'protected',
+    });
+
+    expect(result.removedKeys).toEqual(['orphanPending']);
+    expect(Object.keys(mirror.all())).toEqual(['protected']);
   });
 
   it('counts an invalid cloud record with a valid key as present', () => {

@@ -151,7 +151,7 @@ describe('plugin bundle integration', () => {
     seedMirror(host, 'main', {
       key: 'tmdb_123', id: 123, title: 'BB', img: 'https://img.test/bb.jpg', source: 'tmdb',
       season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
-      hash: 'h1', card: null, updatedAt: 100, pending: true,
+      hash: 'h1', card: null, updatedAt: 100, pending: true, started: true,
     });
     host.emitApp({ type: 'ready' });
     expect(host.domHas('.lwsync-row')).toBe(false);
@@ -313,7 +313,7 @@ describe('plugin bundle integration', () => {
     seedMirror(host, 'main', {
       key: 'tmdb_321', id: 321, title: 'Main', img: '', source: 'tmdb', season: 0, episode: 0,
       time: 100, duration: 1000, percent: 10, completed: false, hash: 'mainHash', updatedAt: 1,
-      pending: true,
+      pending: true, started: true,
     });
     host.emitApp({ type: 'ready' });
     host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });

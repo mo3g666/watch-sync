@@ -244,4 +244,13 @@ describe('Firebase REST adapter', () => {
       [{ status: 0, message: 'Invalid Firebase path' }],
     ]);
   });
+
+  it('reports a malformed history response as an error instead of an empty history', async () => {
+    const http: typeof httpJson = <T>(_opts: HttpRequestOptions, cb: Callback<T>) => {
+      cb(null, 'oops' as unknown as T);
+    };
+    const adapter = new FirebaseAdapter(config, http);
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb)))
+      .rejects.toMatchObject({ status: 0, message: 'Invalid Firebase response' });
+  });
 });

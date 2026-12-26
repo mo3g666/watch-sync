@@ -9,6 +9,7 @@ import type { MirrorStore } from './mirror';
 import type { Outbox } from './outbox';
 import type { ProfileManager } from './profiles';
 import { applyProfileTimeline, deleteTimelineSnapshot, switchTimelineProfile } from './snapshots';
+import { connectionFingerprint } from './space';
 import type { Callback, KeyValueStore, MirrorRecord, PluginConfig, Profile, StorageAdapter } from './types';
 
 export interface SyncDeps {
@@ -63,17 +64,19 @@ export class SyncEngine {
   private retryTimerId: number | null = null;
   private queued: Record<string, number | undefined> = {};
   private readonly lastFlushAt: Record<string, number | undefined> = {};
-  private readonly inFlight: Record<string, boolean | undefined> = {};
-  private inFlightDeletes: Record<string, boolean> = {};
+  private readonly inFlight: Record<string, number | undefined> = {};
+  private readonly inFlightDeletes: Record<string, number | undefined> = {};
   private deleteErrorNotified = false;
-  private tombstoneSeq = 0;
+  private mutationSeq = 0;
   private tombstones: Record<string, number> = {};
+  private localWrites: Record<string, number> = {};
   private lastPullAt: number | null = null;
   private pulling = false;
   private readonly pendingRemovals: string[] = [];
   private pendingTimelineLoad: { activeId: string; deletedId: string | null } | null = null;
   private saveErrorNotified = false;
   private pullErrorNotified = false;
+  private opSeq = 0;
   private stopVersion = 0;
 
   constructor(private readonly deps: SyncDeps) {
@@ -91,10 +94,10 @@ export class SyncEngine {
     this.pulling = false;
     this.pendingRemovals.length = 0;
     this.pendingTimelineLoad = null;
-    this.inFlightDeletes = {};
     this.deleteErrorNotified = false;
-    this.tombstoneSeq = 0;
+    this.mutationSeq = 0;
     this.tombstones = {};
+    this.localWrites = {};
     this.stopTimer();
     if (this.retryTimerId !== null) {
       this.clearTimer(this.retryTimerId);
@@ -177,9 +180,11 @@ export class SyncEngine {
 
   flushDeletions(cb?: () => void): void {
     const deps = this.deps;
+    const space = connectionFingerprint(deps.getConfig());
     const hasProfile = (id: string): boolean => deps.profiles.getProfiles().some(profile => profile.id === id);
-    const entries = deps.deletions.entries()
-      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)]);
+    const entries = deps.deletions.entries(space)
+      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)])
+      .filter(entry => !this.inFlight[entryKey(entry.profileId, entry.key)]);
     const version = this.stopVersion;
     let index = 0;
     const next = (): void => {
@@ -189,32 +194,53 @@ export class SyncEngine {
         const token = entryKey(entry.profileId, entry.key);
         if (this.inFlightDeletes[token]) continue;
         if (this.inFlight[token]) continue;
-        if (!deps.deletions.has(entry.profileId, entry.key)) continue;
-        this.inFlightDeletes[token] = true;
+        if (!deps.deletions.has(entry.profileId, entry.key, space)) continue;
+        const opId = ++this.opSeq;
+        this.inFlightDeletes[token] = opId;
         deps.adapter.deleteRecord(entry.profileId, entry.key, err => {
-          if (version !== this.stopVersion) {
-            delete this.inFlightDeletes[token];
-            return;
-          }
+          if (this.inFlightDeletes[token] === opId) delete this.inFlightDeletes[token];
+          if (version !== this.stopVersion) return;
           if (!hasProfile(entry.profileId)) {
-            delete this.inFlightDeletes[token];
             next();
             return;
           }
+          const stillDeleting = deps.deletions.has(entry.profileId, entry.key, space);
+          let flushNewDraft = false;
           if (err) {
-            if (version === this.stopVersion) this.scheduleRetry();
-            if (!this.deleteErrorNotified) {
-              this.deleteErrorNotified = true;
-              deps.notify(t('sync.deleteError'));
+            if (stillDeleting) {
+              this.scheduleRetry();
+              if (!this.deleteErrorNotified) {
+                this.deleteErrorNotified = true;
+                deps.notify(t('sync.deleteError'));
+              }
+            } else if (deps.outbox.get(entry.profileId, entry.key)) {
+              flushNewDraft = true;
             }
           } else {
             this.deleteErrorNotified = false;
-            if (deps.deletions.has(entry.profileId, entry.key)) {
-              deps.deletions.remove(entry.profileId, entry.key);
+            if (stillDeleting) {
+              try {
+                deps.outbox.remove(entry.profileId, entry.key);
+              } catch {
+                log('Warning: outbox cleanup failed after deletion');
+              }
+              try {
+                deps.mirrorFor(entry.profileId).remove(entry.key);
+              } catch {
+                log('Warning: mirror cleanup failed after deletion');
+              }
+              try {
+                deps.deletions.remove(entry.profileId, entry.key, space);
+              } catch {
+                log('Warning: pending deletion ack write failed');
+              }
+            } else if (deps.outbox.get(entry.profileId, entry.key)) {
+              // The user started watching again while DELETE was in flight.
+              flushNewDraft = true;
             }
           }
-          delete this.inFlightDeletes[token];
           next();
+          if (flushNewDraft && version === this.stopVersion) this.flushOutbox();
         });
         return;
       }
@@ -223,26 +249,52 @@ export class SyncEngine {
     next();
   }
 
-  removeActiveRecord(key: string): void {
+  removeActiveRecord(key: string, profileId?: string): void {
     if (typeof key !== 'string' || key.length === 0) return;
     const deps = this.deps;
-    const profileId = deps.profiles.getActiveId();
-    if (typeof profileId !== 'string' || profileId.length === 0) return;
-    deps.outbox.remove(profileId, key);
-    deps.deletions.add(profileId, key);
-    this.tombstoneSeq += 1;
-    this.tombstones[entryKey(profileId, key)] = this.tombstoneSeq;
-    deps.mirrorFor(profileId).remove(key);
-    this.applyActiveProfileState(profileId);
+    const activeId = deps.profiles.getActiveId();
+    if (typeof activeId !== 'string' || activeId.length === 0) return;
+    if (typeof profileId === 'string' && profileId !== activeId) return;
+    const mirror = deps.mirrorFor(activeId);
+    if (!mirror.get(key)) return;
+    const space = connectionFingerprint(deps.getConfig());
+    try {
+      deps.deletions.add(activeId, key, space);
+    } catch (error) {
+      log('Warning: pending deletion write failed', error);
+      return;
+    }
+    this.mutationSeq += 1;
+    this.tombstones[entryKey(activeId, key)] = this.mutationSeq;
+    try {
+      deps.outbox.remove(activeId, key);
+    } catch (error) {
+      log('Warning: outbox cleanup failed on removal', error);
+    }
+    try {
+      mirror.remove(key);
+    } catch (error) {
+      log('Warning: mirror cleanup failed on removal', error);
+    }
+    const enabled = isEnabled(deps.getConfig());
+    if (enabled) {
+      try {
+        this.applyActiveProfileState(activeId);
+      } catch (error) {
+        log('Warning: active profile update failed on removal', error);
+      }
+    }
     deps.onChange();
     deps.notify(t('row.removed'));
-    if (isEnabled(deps.getConfig())) this.flushDeletions();
+    if (enabled) this.flushDeletions();
   }
 
   flushOutbox(cb?: () => void, force?: boolean): void {
     const deps = this.deps;
     const hasProfile = (id: string): boolean => deps.profiles.getProfiles().some(profile => profile.id === id);
-    const entries = deps.outbox.entries().filter(entry => !this.inFlight[entryKey(entry.profileId, entry.key)]);
+    const entries = deps.outbox.entries()
+      .filter(entry => !this.inFlight[entryKey(entry.profileId, entry.key)])
+      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)]);
     const version = this.stopVersion;
     let index = 0;
     const next = (): void => {
@@ -251,6 +303,7 @@ export class SyncEngine {
         if (!hasProfile(entry.profileId)) continue;
         const token = entryKey(entry.profileId, entry.key);
         if (this.inFlight[token]) continue;
+        if (this.inFlightDeletes[token]) continue;
         // Another flush may have saved or replaced this draft while this loop waited.
         const sent = deps.outbox.get(entry.profileId, entry.key);
         if (!sent) continue;
@@ -263,14 +316,12 @@ export class SyncEngine {
           continue;
         }
         this.lastFlushAt[token] = now;
-        this.inFlight[token] = true;
+        const opId = ++this.opSeq;
+        this.inFlight[token] = opId;
         deps.adapter.putRecord(entry.profileId, entry.key, sent, (err, saved) => {
-          if (version !== this.stopVersion) {
-            delete this.inFlight[token];
-            return;
-          }
+          if (this.inFlight[token] === opId) delete this.inFlight[token];
+          if (version !== this.stopVersion) return;
           if (!hasProfile(entry.profileId)) {
-            delete this.inFlight[token];
             next();
             return;
           }
@@ -283,28 +334,45 @@ export class SyncEngine {
             }
           } else {
             this.saveErrorNotified = false;
-            const current = deps.outbox.get(entry.profileId, entry.key);
-            const deleting = deps.deletions.has(entry.profileId, entry.key);
-            if (!deleting && (!current || JSON.stringify(sent) === JSON.stringify(current))) {
-              deps.outbox.remove(entry.profileId, entry.key);
-              try {
-                const mirror = deps.mirrorFor(entry.profileId);
-                if (!mirror.get(entry.key) || mirror.get(entry.key)?.started !== true) {
-                  mirror.put({ ...saved, pending: false });
-                  mirror.prune(LIMITS.MIRROR_LIMIT);
+            try {
+              const space = connectionFingerprint(deps.getConfig());
+              const current = deps.outbox.get(entry.profileId, entry.key);
+              const deleting = deps.deletions.has(entry.profileId, entry.key, space);
+              if (deleting) {
+                try {
+                  deps.outbox.remove(entry.profileId, entry.key);
+                } catch {
+                  log('Warning: outbox cleanup failed after upload during deletion');
                 }
-              } catch {
-                log('Warning: mirror write failed after saving progress');
+              } else if (!current || JSON.stringify(sent) === JSON.stringify(current)) {
+                try {
+                  deps.outbox.remove(entry.profileId, entry.key);
+                } catch {
+                  log('Warning: outbox cleanup failed after save');
+                }
+                try {
+                  const mirror = deps.mirrorFor(entry.profileId);
+                  if (!mirror.get(entry.key) || mirror.get(entry.key)?.started !== true) {
+                    mirror.put({ ...saved, pending: false });
+                    mirror.prune(LIMITS.MIRROR_LIMIT);
+                    this.mutationSeq += 1;
+                    this.localWrites[token] = this.mutationSeq;
+                  }
+                } catch {
+                  log('Warning: mirror write failed after saving progress');
+                }
+              } else {
+                needsFollowUp = true;
               }
-            } else if (!deleting) {
-              needsFollowUp = true;
+              deps.onChange();
+            } catch (error) {
+              log('Warning: outbox confirmation failed', error);
             }
-            deps.onChange();
           }
-          delete this.inFlight[token];
           if (needsFollowUp && version === this.stopVersion) this.queueFlush(entry.profileId, entry.key);
-          if (version === this.stopVersion && deps.deletions.has(entry.profileId, entry.key)) {
-            this.flushDeletions();
+          if (version === this.stopVersion) {
+            const space = connectionFingerprint(deps.getConfig());
+            if (deps.deletions.has(entry.profileId, entry.key, space)) this.flushDeletions();
           }
           next();
         });
@@ -332,8 +400,9 @@ export class SyncEngine {
   }
 
   cleanupLocalProfile(id: string): void {
+    const space = connectionFingerprint(this.deps.getConfig());
     this.deps.outbox.removeProfile(id);
-    this.deps.deletions.removeProfile(id);
+    this.deps.deletions.removeProfile(id, space);
     this.deps.store.remove(KEYS.MIRROR_PREFIX + id);
     deleteTimelineSnapshot(this.deps.store, id);
   }
@@ -353,8 +422,34 @@ export class SyncEngine {
     return Object.keys(records).map(key => records[key]);
   }
 
+  private applyPendingDeletions(profileId: string, space: string): void {
+    const deps = this.deps;
+    deps.deletions.entries(space).forEach(entry => {
+      if (entry.profileId !== profileId) return;
+      try {
+        deps.outbox.remove(profileId, entry.key);
+      } catch {
+        log('Warning: outbox cleanup failed while replaying deletion');
+      }
+      try {
+        deps.mirrorFor(profileId).remove(entry.key);
+      } catch {
+        log('Warning: mirror cleanup failed while replaying deletion');
+      }
+    });
+  }
+
+  private pendingDeletionKeys(profileId: string, space: string): string[] {
+    return this.deps.deletions.entries(space)
+      .filter(entry => entry.profileId === profileId)
+      .map(entry => entry.key);
+  }
+
   private applyActiveProfileState(profileId: string): void {
-    const records = this.mirrorRecords(profileId);
+    const space = connectionFingerprint(this.deps.getConfig());
+    this.applyPendingDeletions(profileId, space);
+    const pendingKeys = this.pendingDeletionKeys(profileId, space);
+    const records = this.mirrorRecords(profileId).filter(record => pendingKeys.indexOf(record.key) === -1);
     applyProfileTimeline(this.deps.store, profileId, records);
     applyProfileHistory(this.deps.store, records);
   }
@@ -362,24 +457,30 @@ export class SyncEngine {
   private pullHistory(version: number): void {
     const deps = this.deps;
     const activeId = deps.profiles.getActiveId();
+    const space = connectionFingerprint(deps.getConfig());
     const deletingAtStart: Record<string, boolean> = {};
-    deps.deletions.entries().forEach(entry => {
+    deps.deletions.entries(space).forEach(entry => {
       if (entry.profileId === activeId) deletingAtStart[entryKey(entry.profileId, entry.key)] = true;
     });
-    const pullSeq = this.tombstoneSeq;
+    const pullSeq = this.mutationSeq;
     deps.adapter.listHistory(activeId, LIMITS.HISTORY_LIMIT, (err, records) => this.runPullStep(version, () => {
       try {
         if (err) deps.notify(t('sync.historyReadError'));
+        else if (!Array.isArray(records)) deps.notify(t('sync.historyReadError'));
         else if (deps.profiles.getProfiles().some(profile => profile.id === activeId)) {
           const mirror = deps.mirrorFor(activeId);
           const isDeleting = (profileId: string, key: string): boolean => {
             const token = entryKey(profileId, key);
             if (deletingAtStart[token]) return true;
-            if (deps.deletions.has(profileId, key)) return true;
+            if (deps.deletions.has(profileId, key, space)) return true;
             const seq = this.tombstones[token];
             return typeof seq === 'number' && seq > pullSeq;
           };
-          mergeCloudRecords(records || [], {
+          const isProtected = (profileId: string, key: string): boolean => {
+            const seq = this.localWrites[entryKey(profileId, key)];
+            return typeof seq === 'number' && seq > pullSeq;
+          };
+          mergeCloudRecords(records, {
             profileId: activeId,
             mirror,
             outbox: deps.outbox,
@@ -393,9 +494,9 @@ export class SyncEngine {
               },
             },
           });
-          reconcileCloudRecords(records || [], { profileId: activeId, mirror, outbox: deps.outbox });
+          reconcileCloudRecords(records, { profileId: activeId, mirror, outbox: deps.outbox, isProtected });
           mirror.prune(LIMITS.MIRROR_LIMIT);
-          this.clearTombstones(pullSeq);
+          this.clearMutations(pullSeq);
         }
       } finally {
         if (version === this.stopVersion) {
@@ -414,10 +515,14 @@ export class SyncEngine {
     }));
   }
 
-  private clearTombstones(upTo: number): void {
-    const tokens = Object.keys(this.tombstones);
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (this.tombstones[tokens[i]] <= upTo) delete this.tombstones[tokens[i]];
+  private clearMutations(upTo: number): void {
+    const nameSets = [this.tombstones, this.localWrites];
+    for (let setIndex = 0; setIndex < nameSets.length; setIndex += 1) {
+      const map = nameSets[setIndex];
+      const tokens = Object.keys(map);
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (map[tokens[i]] <= upTo) delete map[tokens[i]];
+      }
     }
   }
 

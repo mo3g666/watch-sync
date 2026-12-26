@@ -12,17 +12,17 @@ function rec(key = 'tmdb_1'): MirrorRecord {
 }
 
 describe('hookFavoriteRemove', () => {
-  it('calls the handler when Favorite.listener removes history from a row card', () => {
+  it('calls the handler with the card profile when Favorite.listener removes history', () => {
     const host = createHost();
-    const removed: MirrorRecord[] = [];
-    hookFavoriteRemove(record => removed.push(record));
+    const removed: Array<{ key: string; profileId: string }> = [];
+    hookFavoriteRemove((record, profileId) => removed.push({ key: record.key, profileId }));
     const record = rec();
 
     host.Lampa.Favorite.listener.send('remove', {
-      where: 'history', method: 'id', card: { id: 1, lwsync: record },
+      where: 'history', method: 'id', card: { id: 1, lwsync: record, lwsyncProfileId: 'p1' },
     });
 
-    expect(removed).toEqual([record]);
+    expect(removed).toEqual([{ key: record.key, profileId: 'p1' }]);
   });
 
   it('ignores other bookmark changes and cards not from our row', () => {
@@ -31,10 +31,12 @@ describe('hookFavoriteRemove', () => {
     hookFavoriteRemove(onRemove);
     const listener = host.Lampa.Favorite.listener;
 
-    listener.send('remove', { where: 'like', method: 'id', card: { lwsync: rec() } });
-    listener.send('remove', { where: 'history', method: 'card', card: { lwsync: rec() } });
+    listener.send('remove', { where: 'like', method: 'id', card: { lwsync: rec(), lwsyncProfileId: 'p1' } });
+    listener.send('remove', { where: 'history', method: 'card', card: { lwsync: rec(), lwsyncProfileId: 'p1' } });
     listener.send('remove', { where: 'history', method: 'id', card: { id: 2 } });
-    listener.send('remove', { where: 'history', method: 'id', card: { lwsync: { key: '' } } });
+    listener.send('remove', { where: 'history', method: 'id', card: { lwsync: { key: '' }, lwsyncProfileId: 'p1' } });
+    listener.send('remove', { where: 'history', method: 'id', card: { lwsync: rec() } });
+    listener.send('remove', { where: 'history', method: 'id', card: { lwsync: rec(), lwsyncProfileId: '' } });
     listener.send('remove', { where: 'history', method: 'id' });
 
     expect(onRemove).not.toHaveBeenCalled();
@@ -43,23 +45,23 @@ describe('hookFavoriteRemove', () => {
   it('falls back to state:changed when Favorite.listener is missing', () => {
     const host = createHost();
     host.Lampa.Favorite.listener = undefined;
-    const removed: MirrorRecord[] = [];
-    hookFavoriteRemove(record => removed.push(record));
+    const removed: Array<{ key: string; profileId: string }> = [];
+    hookFavoriteRemove((record, profileId) => removed.push({ key: record.key, profileId }));
 
     host.Lampa.Listener.send('state:changed', {
       target: 'favorite', method: 'remove', type: 'history',
-      card: { lwsync: rec('tmdb_2') },
+      card: { lwsync: rec('tmdb_2'), lwsyncProfileId: 'p2' },
     });
-    expect(removed.map(record => record.key)).toEqual(['tmdb_2']);
+    expect(removed).toEqual([{ key: 'tmdb_2', profileId: 'p2' }]);
 
     host.Lampa.Listener.send('state:changed', { target: 'favorite', reason: 'read' });
     host.Lampa.Listener.send('state:changed', {
       target: 'favorite', reason: 'update', method: 'remove', type: 'like',
-      card: { lwsync: rec('tmdb_3') },
+      card: { lwsync: rec('tmdb_3'), lwsyncProfileId: 'p2' },
     });
     host.Lampa.Listener.send('state:changed', {
       target: 'timeline', reason: 'update', type: 'history', method: 'remove',
-      card: { lwsync: rec('tmdb_4') },
+      card: { lwsync: rec('tmdb_4'), lwsyncProfileId: 'p2' },
     });
     expect(removed).toHaveLength(1);
   });

@@ -72,6 +72,10 @@ function encodeSegment(value: string): string | null {
   }
 }
 
+function hasItems<T>(list: PocketBaseList<T> | null | undefined): list is PocketBaseList<T> {
+  return !!list && typeof list === 'object' && !Array.isArray(list) && Array.isArray(list.items);
+}
+
 function itemsOf<T>(list: PocketBaseList<T> | null | undefined): T[] {
   return list && Array.isArray(list.items) ? list.items : [];
 }
@@ -257,6 +261,7 @@ export class PocketBaseAdapter implements StorageAdapter {
     const path = 'sync_history/records?filter=' + filter + '&sort=-updated&perPage=' + limit;
     this.request<PocketBaseList<PocketBaseHistory>>('GET', path, (err, list) => {
       if (err) return cb(err);
+      if (!hasItems(list)) return cb({ status: 0, message: 'Invalid PocketBase response' });
       const records = itemsOf(list).map(historyFromRecord).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
       cb(null, records);
     });
@@ -280,6 +285,7 @@ export class PocketBaseAdapter implements StorageAdapter {
     const findPath = 'sync_history/records?filter=' + filter + '&perPage=1';
     this.request<PocketBaseList<PocketBaseHistory>>('GET', findPath, (err, list) => {
       if (err) return cb(err);
+      if (!hasItems(list)) return cb({ status: 0, message: 'Invalid PocketBase response' });
       const existing = itemsOf(list)[0];
       if (existing) {
         this.patchHistory(existing.id, payload, cb);
@@ -311,9 +317,13 @@ export class PocketBaseAdapter implements StorageAdapter {
     const findPath = 'sync_history/records?filter=' + filter + '&perPage=1';
     this.request<PocketBaseList<PocketBaseHistory>>('GET', findPath, (err, list) => {
       if (err) return cb(err);
+      if (!hasItems(list)) return cb({ status: 0, message: 'Invalid PocketBase response' });
       const existing = itemsOf(list)[0];
       if (!existing) return cb(null);
-      this.request<unknown>('DELETE', 'sync_history/records/' + existing.id, deleteErr => cb(deleteErr));
+      this.request<unknown>('DELETE', 'sync_history/records/' + existing.id, deleteErr => {
+        if (deleteErr && deleteErr.status === 404) return cb(null);
+        cb(deleteErr);
+      });
     });
   }
 

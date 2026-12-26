@@ -30,6 +30,7 @@ export interface ReconcileDeps {
   profileId: string;
   mirror: MirrorStore;
   outbox: Outbox;
+  isProtected?: (profileId: string, key: string) => boolean;
 }
 
 function hasOwn(target: Record<string, unknown>, key: string): boolean {
@@ -94,8 +95,9 @@ export function reconcileCloudRecords(records: RecordData[], deps: ReconcileDeps
     const key = keys[i];
     if (hasOwn(cloudKeys, key)) continue;
     const existing = mirrorRecords[key];
-    if (existing && existing.pending === true) continue;
+    if (existing && existing.started === true) continue;
     if (deps.outbox.get(deps.profileId, key)) continue;
+    if (deps.isProtected && deps.isProtected(deps.profileId, key)) continue;
     deps.mirror.remove(key);
     removedKeys.push(key);
   }

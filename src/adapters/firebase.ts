@@ -91,6 +91,9 @@ export class FirebaseAdapter implements StorageAdapter {
     const path = ['history', profileId];
     const finish: Callback<Nodes<StoredRecord> | null> = (err, nodes) => {
       if (err) return cb(err);
+      if (nodes !== null && (typeof nodes !== 'object' || Array.isArray(nodes))) {
+        return cb({ status: 0, message: 'Invalid Firebase response' });
+      }
       cb(null, historyList(nodes, limit));
     };
     this.request<Nodes<StoredRecord> | null>('GET', path, (err, nodes) => {

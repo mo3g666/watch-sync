@@ -5,9 +5,10 @@ import type { KeyValueStore } from './types';
 export interface DeletionEntry {
   profileId: string;
   key: string;
+  space: string;
 }
 
-type DeletionTree = Record<string, Record<string, number>>;
+type DeletionTree = Record<string, Record<string, Record<string, number>>>;
 
 function hasOwn(target: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(target, key);
@@ -39,74 +40,93 @@ export class Deletions {
     this.store = store;
   }
 
+  entries(space?: string): DeletionEntry[] {
+    const tree = this.read();
+    const spaces = typeof space === 'string' ? (hasOwn(tree, space) ? [space] : []) : Object.keys(tree);
+    const result: DeletionEntry[] = [];
+    spaces.forEach((spaceId) => {
+      const profiles = tree[spaceId];
+      Object.keys(profiles).forEach((profileId) => {
+        const branch = profiles[profileId];
+        Object.keys(branch).forEach((key) => {
+          result.push({ profileId, key, space: spaceId });
+        });
+      });
+    });
+    return result;
+  }
+
+  has(profileId: string, key: string, space: string): boolean {
+    if (!isValidText(profileId) || !isValidText(key) || !isValidText(space)) return false;
+    const tree = this.read();
+    if (!hasOwn(tree, space)) return false;
+    const profiles = tree[space];
+    if (!hasOwn(profiles, profileId)) return false;
+    return hasOwn(profiles[profileId], key);
+  }
+
+  add(profileId: string, key: string, space: string): void {
+    if (!isValidText(profileId) || !isValidText(key) || !isValidText(space)) return;
+    const tree = this.read();
+    const profiles: Record<string, Record<string, number>> = hasOwn(tree, space) ? tree[space] : {};
+    const branch: Record<string, number> = hasOwn(profiles, profileId) ? profiles[profileId] : {};
+    setOwn(branch, key, Date.now());
+    setOwn(profiles, profileId, branch);
+    setOwn(tree, space, profiles);
+    this.write(tree);
+  }
+
+  remove(profileId: string, key: string, space: string): void {
+    if (!isValidText(profileId) || !isValidText(key) || !isValidText(space)) return;
+    const tree = this.read();
+    if (!hasOwn(tree, space)) return;
+    const profiles = tree[space];
+    if (!hasOwn(profiles, profileId)) return;
+    const branch = profiles[profileId];
+    if (!hasOwn(branch, key)) return;
+    delete branch[key];
+    if (Object.keys(branch).length === 0) delete profiles[profileId];
+    if (Object.keys(profiles).length === 0) delete tree[space];
+    this.write(tree);
+  }
+
+  removeProfile(profileId: string, space: string): void {
+    if (!isValidText(profileId) || !isValidText(space)) return;
+    const tree = this.read();
+    if (!hasOwn(tree, space)) return;
+    const profiles = tree[space];
+    if (!hasOwn(profiles, profileId)) return;
+    delete profiles[profileId];
+    if (Object.keys(profiles).length === 0) delete tree[space];
+    this.write(tree);
+  }
+
   private read(): DeletionTree {
     const raw = readMap<unknown>(this.store, KEYS.DELETES);
     const tree: DeletionTree = {};
-    Object.keys(raw).forEach((profileId) => {
-      if (!isValidText(profileId)) return;
-      const branch = raw[profileId];
-      if (!isPlainObject(branch)) return;
-      const keys: Record<string, number> = {};
-      Object.keys(branch).forEach((key) => {
-        if (!isValidText(key)) return;
-        const value = branch[key];
-        if (typeof value === 'number' && isFinite(value)) {
-          setOwn(keys, key, value);
-        }
+    Object.keys(raw).forEach((space) => {
+      if (!isValidText(space)) return;
+      const spaceBranch = raw[space];
+      if (!isPlainObject(spaceBranch)) return;
+      const profiles: Record<string, Record<string, number>> = {};
+      Object.keys(spaceBranch).forEach((profileId) => {
+        if (!isValidText(profileId)) return;
+        const branch = spaceBranch[profileId];
+        if (!isPlainObject(branch)) return;
+        const keys: Record<string, number> = {};
+        Object.keys(branch).forEach((key) => {
+          if (!isValidText(key)) return;
+          const value = branch[key];
+          if (typeof value === 'number' && isFinite(value)) setOwn(keys, key, value);
+        });
+        if (Object.keys(keys).length > 0) setOwn(profiles, profileId, keys);
       });
-      setOwn(tree, profileId, keys);
+      if (Object.keys(profiles).length > 0) setOwn(tree, space, profiles);
     });
     return tree;
   }
 
   private write(tree: DeletionTree): void {
     this.store.set(KEYS.DELETES, tree);
-  }
-
-  entries(): DeletionEntry[] {
-    const tree = this.read();
-    const result: DeletionEntry[] = [];
-    Object.keys(tree).forEach((profileId) => {
-      const branch = tree[profileId];
-      Object.keys(branch).forEach((key) => {
-        result.push({ profileId, key });
-      });
-    });
-    return result;
-  }
-
-  has(profileId: string, key: string): boolean {
-    if (!isValidText(profileId) || !isValidText(key)) return false;
-    const tree = this.read();
-    if (!hasOwn(tree, profileId)) return false;
-    return hasOwn(tree[profileId], key);
-  }
-
-  add(profileId: string, key: string): void {
-    if (!isValidText(profileId) || !isValidText(key)) return;
-    const tree = this.read();
-    const branch: Record<string, number> = hasOwn(tree, profileId) ? tree[profileId] : {};
-    setOwn(branch, key, Date.now());
-    setOwn(tree, profileId, branch);
-    this.write(tree);
-  }
-
-  remove(profileId: string, key: string): void {
-    if (!isValidText(profileId) || !isValidText(key)) return;
-    const tree = this.read();
-    if (!hasOwn(tree, profileId)) return;
-    const branch = tree[profileId];
-    if (!hasOwn(branch, key)) return;
-    delete branch[key];
-    if (Object.keys(branch).length === 0) delete tree[profileId];
-    this.write(tree);
-  }
-
-  removeProfile(profileId: string): void {
-    if (!isValidText(profileId)) return;
-    const tree = this.read();
-    if (!hasOwn(tree, profileId)) return;
-    delete tree[profileId];
-    this.write(tree);
   }
 }

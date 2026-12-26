@@ -17,6 +17,7 @@ import { ProfileManager } from './profiles';
 import { ContinueRow } from './row';
 import { registerSettings } from './settings';
 import { switchTimelineProfile } from './snapshots';
+import { connectionFingerprint } from './space';
 import { lampaStore } from './storage';
 import { SyncEngine } from './sync';
 import type { ProfileActions } from './sync';
@@ -146,8 +147,12 @@ function boot(): void {
       const activeId = profiles.getActiveId();
       if (!activeId) return [];
       const records = mirrorFor(activeId).all();
-      return Object.keys(records).map(key => records[key]);
+      const space = connectionFingerprint(getConfig());
+      return Object.keys(records)
+        .map(key => records[key])
+        .filter(record => !deletions.has(activeId, record.key, space));
     },
+    getProfileId: () => profiles.getActiveId(),
     getShowRow: () => getConfig().showRow,
     onLaunch: record => player.launch(record),
     onSelectError: userNotify,
@@ -207,7 +212,7 @@ function boot(): void {
   sync.start();
   capture.start();
   player.hookPlayer();
-  hookFavoriteRemove(record => sync.removeActiveRecord(record.key));
+  hookFavoriteRemove((record, profileId) => sync.removeActiveRecord(record.key, profileId));
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
     Lampa.Listener.follow('activity', (event: { type?: string; component?: string } | null) => {

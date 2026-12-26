@@ -4,6 +4,7 @@ import { getConfig, KEYS, LIMITS } from '../src/config';
 import { Deletions } from '../src/deletions';
 import { MirrorStore } from '../src/mirror';
 import { Outbox } from '../src/outbox';
+import { connectionFingerprint } from '../src/space';
 import { lampaStore } from '../src/storage';
 import { withTimelineSuppressed } from '../src/timelineGuard';
 import { createHost } from './helpers/host';
@@ -17,6 +18,7 @@ let capture: Capture;
 let queued: Array<{ profileId: string; key: string }>;
 let destroyed: number;
 let changed: number;
+let space: string;
 
 function makeCapture(): Capture {
   return new Capture({
@@ -48,6 +50,7 @@ const firstPlay = {
 beforeEach(() => {
   host = createHost();
   store = lampaStore();
+  space = connectionFingerprint(getConfig());
   outbox = new Outbox(store);
   deletions = new Deletions(store);
   mirror = new MirrorStore(store, 'p1');
@@ -162,22 +165,22 @@ describe('capture', () => {
 
   it('clears a pending deletion when new progress is captured', () => {
     capture.start();
-    deletions.add('p1', 'tmdb_123');
-    deletions.add('p1', 'other');
-    deletions.add('p2', 'tmdb_123');
+    deletions.add('p1', 'tmdb_123', space);
+    deletions.add('p1', 'other', space);
+    deletions.add('p2', 'tmdb_123', space);
     host.emitPlayer('start', firstPlay);
     host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
 
-    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
-    expect(deletions.has('p1', 'other')).toBe(true);
-    expect(deletions.has('p2', 'tmdb_123')).toBe(true);
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(false);
+    expect(deletions.has('p1', 'other', space)).toBe(true);
+    expect(deletions.has('p2', 'tmdb_123', space)).toBe(true);
   });
 
   it('clears a pending deletion when the next episode of a completed series starts', () => {
     capture.start();
     host.emitPlayer('start', firstPlay);
     host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
-    deletions.add('p1', 'tmdb_123');
+    deletions.add('p1', 'tmdb_123', space);
 
     host.emitPlayer('start', {
       card: { id: 123, title: 'BB', source: 'tmdb' },
@@ -186,19 +189,59 @@ describe('capture', () => {
       timeline: { hash: 'h2' },
     });
 
-    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(false);
     expect(mirror.get('tmdb_123')).toMatchObject({ started: true, episode: 6 });
+  });
+
+  it('does not clear a pending deletion for the same completed episode', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
+    deletions.add('p1', 'tmdb_123', space);
+
+    host.emitPlayer('start', firstPlay);
+
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
+    expect(mirror.get('tmdb_123')).toMatchObject({ completed: true });
+    expect(mirror.get('tmdb_123')?.started).toBeUndefined();
+  });
+
+  it('does not clear a pending deletion when episode metadata is missing', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 950, duration: 1000, updated: 1 });
+    deletions.add('p1', 'tmdb_123', space);
+
+    host.emitPlayer('start', {
+      card: { id: 123, title: 'BB', source: 'tmdb' },
+      timeline: { hash: 'h2' },
+    });
+
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
+    expect(mirror.get('tmdb_123')).toMatchObject({ completed: true, season: 1, episode: 5 });
   });
 
   it('keeps a pending deletion when the player is opened without new progress', () => {
     capture.start();
-    deletions.add('p1', 'tmdb_123');
+    deletions.add('p1', 'tmdb_123', space);
 
     host.emitPlayer('start', firstPlay);
-    expect(deletions.has('p1', 'tmdb_123')).toBe(true);
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
 
     host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
-    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(false);
+  });
+
+  it('does not clear a pending deletion from a late update after player destroy', () => {
+    capture.start();
+    deletions.add('p1', 'tmdb_123', space);
+    host.emitPlayer('start', firstPlay);
+    host.emitPlayer('destroy');
+
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
+    expect(outbox.get('p1', 'tmdb_123')).toBeNull();
   });
 
   it('skips updates below the minimum watch time', () => {

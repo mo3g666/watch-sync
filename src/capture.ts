@@ -5,6 +5,7 @@ import type { PlayMeta } from './metadata';
 import { MirrorStore } from './mirror';
 import { Outbox } from './outbox';
 import { isTimelineSuppressed } from './timelineGuard';
+import { connectionFingerprint } from './space';
 import type { Deletions } from './deletions';
 import type { MirrorRecord, PluginConfig } from './types';
 
@@ -45,6 +46,7 @@ export class Capture {
   private hashMeta: Record<string, PlayMeta> = {};
   private currentMeta: PlayMeta | null = null;
   private seen: string[] = [];
+  private playing = false;
   private started = false;
 
   constructor(deps: CaptureDeps) {
@@ -69,6 +71,7 @@ export class Capture {
     }
     const meta = describePlay(source, this.activeAct());
     if (!isValidMeta(meta)) return;
+    this.playing = true;
     this.currentMeta = meta;
     if (meta.hash) this.hashMeta[meta.hash] = meta;
     this.markCompletedSeriesStarted(meta);
@@ -83,10 +86,11 @@ export class Capture {
       const mirror = this.deps.mirrorFor(profileId);
       const existing = mirror.get(key);
       if (!existing || !existing.completed) return;
-      this.deps.deletions.remove(profileId, key);
-      const season = meta.season > 0 ? meta.season : existing.season;
-      const episode = meta.episode > 0 ? meta.episode : existing.episode;
+      const season = meta.season > 0 ? meta.season : 0;
+      const episode = meta.episode > 0 ? meta.episode : 0;
       if (!(season > 0 || episode > 0)) return;
+      if (season === existing.season && episode === existing.episode) return;
+      this.deps.deletions.remove(profileId, key, connectionFingerprint(this.deps.getConfig()));
       const placeholder: MirrorRecord = {
         key,
         id: meta.id,
@@ -116,6 +120,7 @@ export class Capture {
   }
 
   handlePlayerDestroy(): void {
+    this.playing = false;
     this.currentMeta = null;
     if (this.deps.onPlayerDestroyed) this.deps.onPlayerDestroyed();
   }
@@ -161,7 +166,11 @@ export class Capture {
     const profileId = this.deps.getActiveProfileId();
     if (typeof profileId !== 'string' || profileId.length === 0) return;
 
-    this.deps.deletions.remove(profileId, draft.key);
+    const space = connectionFingerprint(this.deps.getConfig());
+    if (this.deps.deletions.has(profileId, draft.key, space)) {
+      if (!this.playing) return;
+      this.deps.deletions.remove(profileId, draft.key, space);
+    }
     this.deps.outbox.put(profileId, draft.key, draft);
     const mirrorRecord: MirrorRecord = {
       ...draft,

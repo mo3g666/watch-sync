@@ -8,6 +8,7 @@ export function rowTitle(): string {
 
 export interface RowDeps {
   getRecords: () => MirrorRecord[];
+  getProfileId?: () => string;
   getShowRow: () => boolean;
   onLaunch: (record: MirrorRecord) => void;
   onSelectError?: (msg: string) => void;
@@ -33,6 +34,7 @@ export class ContinueRow {
   readonly markerClass = 'lwsync-row';
   private currentLine: LineLike | null = null;
   private currentItems = '';
+  private currentKeys: string[] = [];
   private comp: any = null;
   private deferred = false;
   private forceRefresh = false;
@@ -68,8 +70,10 @@ export class ContinueRow {
       return;
     }
     const forceRebuild = !!force || this.forceRefresh;
+    const itemKeys = items.map(item => String(item.key));
     const wasFocused = !!mounted && comp.items[comp.active] === this.currentLine;
-    if (mounted && !forceRebuild && wasFocused) {
+    const lostKey = this.currentKeys.some(key => itemKeys.indexOf(key) === -1);
+    if (mounted && !forceRebuild && wasFocused && !lostKey) {
       this.deferred = true;
       return;
     }
@@ -77,9 +81,14 @@ export class ContinueRow {
 
     this.detach();
 
+    const profileId = this.deps.getProfileId ? this.deps.getProfileId() : '';
     const line = new Lampa.InteractionLine({
       title: rowTitle(),
-      results: items.map(toCardData),
+      results: items.map((record) => {
+        const data = toCardData(record);
+        data.lwsyncProfileId = profileId;
+        return data;
+      }),
       noimage: true,
       more: false,
     }, {
@@ -112,6 +121,7 @@ export class ContinueRow {
     this.comp = comp;
     this.currentLine = line;
     this.currentItems = itemsKey;
+    this.currentKeys = itemKeys;
     this.deferred = false;
     try {
       if (typeof Lampa !== 'undefined' && Lampa.Layer && typeof Lampa.Layer.visible === 'function') {
@@ -153,6 +163,7 @@ export class ContinueRow {
     const comp = this.comp;
     this.currentLine = null;
     this.currentItems = '';
+    this.currentKeys = [];
     this.comp = null;
     this.deferred = false;
     if (!line) return;

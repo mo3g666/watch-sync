@@ -32,6 +32,7 @@ beforeEach(() => {
   errors = [];
   row = new ContinueRow({
     getRecords: () => records,
+    getProfileId: () => 'p1',
     getShowRow: () => showRow,
     onLaunch: (record) => { launched.push(record); },
     onSelectError: (msg) => { errors.push(msg); },
@@ -314,6 +315,27 @@ describe('ContinueRow', () => {
     expect(mainComp().items[0]).toBe(rebuilt);
     expect((rebuilt.opts.results as any[]).map((item) => item.lwsync)).toEqual([second, first]);
     expect(mainComp().active).toBe(1);
+  });
+
+  it('rebuilds immediately while focused when a displayed card is removed', () => {
+    const first = rec('first', { updatedAt: 500 });
+    const second = rec('second', { updatedAt: 600 });
+    records = [first, second];
+    row.refresh();
+    const previous = host.interactionLines[0];
+    mainComp().active = 0;
+
+    records = [second];
+    row.refresh();
+
+    expect(host.interactionLines).toHaveLength(2);
+    const rebuilt = host.interactionLines[1];
+    expect(mainComp().items[0]).toBe(rebuilt);
+    expect(mainComp().active).toBe(0);
+    const results = rebuilt.opts.results as any[];
+    expect(results.map(item => item.lwsync.key)).toEqual(['second']);
+    expect(results[0].lwsyncProfileId).toBe('p1');
+    expect(mainComp().items.indexOf(previous)).toBe(-1);
   });
 
   it('rebuilds a deferred row when moving focus up to the header', () => {
