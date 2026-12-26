@@ -2,6 +2,8 @@ import { createAdapter } from './adapters';
 import { Capture } from './capture';
 import { getConfig, isEnabled, KEYS } from './config';
 import { Deletions } from './deletions';
+import { Environment } from './environment';
+import { hookFavoriteRemove } from './favoriteRemove';
 import { applyHeadUi } from './headUi';
 import { httpJson } from './http';
 import { t } from './i18n';
@@ -63,6 +65,7 @@ function boot(): void {
   win.lwsync_ready = true;
 
   const store = lampaStore();
+  const environment = new Environment();
   let currentCfg = getConfig();
   let connectionEpoch = 0;
   // Check each response before the adapter can continue a multi-request operation.
@@ -183,6 +186,7 @@ function boot(): void {
     const changed = next.backend !== currentCfg.backend || next.url !== currentCfg.url || next.key !== currentCfg.key;
     const enabledChanged = next.enabled !== currentCfg.enabled;
     currentCfg = next;
+    environment.setActive(isEnabled(next));
     const reconnect = changed || (hasConnectionSettings(next) && !currentAdapter);
     if (reconnect || enabledChanged) connectionEpoch += 1;
     if (reconnect) {
@@ -199,9 +203,11 @@ function boot(): void {
     row.refresh();
   }
 
+  environment.setActive(isEnabled(currentCfg));
   sync.start();
   capture.start();
   player.hookPlayer();
+  hookFavoriteRemove(record => sync.removeActiveRecord(record.key));
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
     Lampa.Listener.follow('activity', (event: { type?: string; component?: string } | null) => {

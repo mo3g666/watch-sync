@@ -19,6 +19,8 @@ English | [Русский](README.ru.md)
 - **Cross-device progress sync** — resume a movie or episode on any device from the same second.
 - **Profiles** — each profile keeps its own watch history. Switch profiles from a button in the Lampa header.
 - **Continue watching** — unfinished movies and series of the active profile appear on the home screen with posters, episode badges and progress bars.
+- **Remove from Continue watching** — uncheck “History” in the card action menu of a Watch Sync card to delete the title from the profile, Lampa history and the cloud on all devices.
+- **CUB sync off** — while Watch Sync is enabled and configured, Lampa’s CUB sync is disabled and the built-in home “Continue watching” row is hidden in favour of the Watch Sync row.
 - **Lampa history sync** — the local `Timeline` and “History” bookmarks are rebuilt from the active profile, so stale records from other profiles do not leak in.
 - **Works offline** — local mirror and a persistent outbox keep changes until the network is back.
 - **Two storage backends** — Firebase Realtime Database (Spark-friendly REST) or self-hosted PocketBase.
@@ -134,6 +136,7 @@ Select **PocketBase** in Lampa, enter the root HTTPS proxy URL and the key. Do n
 - The local mirror stores the active profile’s records, so the “Continue watching” row and history work without a network connection.
 - Lampa’s `Timeline` and “History” bookmarks are rebuilt from the active profile’s cloud/mirror records.
 - Clicking a card resumes playback from the saved timecode, season and episode.
+- Removing a title is queued locally and sent as a cloud deletion with the same retry timer as progress uploads; on the next poll other devices drop records that are no longer in the cloud while keeping their pending changes.
 
 ## Development
 
@@ -151,6 +154,7 @@ The project uses TypeScript, esbuild, Vitest and Lampa’s global `$`; jQuery is
 - No history import or migration between backends. The local mirror and outbox are tied to profile identifiers, not the database URL — do not point the same device at another database.
 - HTTPS only. Data is not encrypted by the plugin on the server; HTTPS protects it in transit.
 - One shared key grants full access to all profiles’ data, including deletion. The key is stored in `Lampa.Storage`; Firebase sends it in the URL, PocketBase in the `X-Sync-Key` header.
+- While Watch Sync is enabled and configured, CUB bookmarks, timecodes, achievements and watch history are not synced to the CUB account; the built-in `continue_watch` row is hidden only on the home screen (category screens keep it). If another device uploads progress that was recorded before the deletion, the title can reappear.
 
 ---
 

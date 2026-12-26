@@ -151,7 +151,7 @@ describe('plugin bundle integration', () => {
     seedMirror(host, 'main', {
       key: 'tmdb_123', id: 123, title: 'BB', img: 'https://img.test/bb.jpg', source: 'tmdb',
       season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
-      hash: 'h1', card: null, updatedAt: 100,
+      hash: 'h1', card: null, updatedAt: 100, pending: true,
     });
     host.emitApp({ type: 'ready' });
     expect(host.domHas('.lwsync-row')).toBe(false);
@@ -313,6 +313,7 @@ describe('plugin bundle integration', () => {
     seedMirror(host, 'main', {
       key: 'tmdb_321', id: 321, title: 'Main', img: '', source: 'tmdb', season: 0, episode: 0,
       time: 100, duration: 1000, percent: 10, completed: false, hash: 'mainHash', updatedAt: 1,
+      pending: true,
     });
     host.emitApp({ type: 'ready' });
     host.emitPlayer('start', { card: { id: 123, title: 'BB', source: 'tmdb' }, timeline: { hash: 'h1' } });
@@ -441,5 +442,72 @@ describe('plugin bundle integration', () => {
     vi.advanceTimersByTime(60000);
     expect(host.ajaxCalls).toHaveLength(0);
     expect(host.storageGet('lws_outbox')).toMatchObject({ main: { tmdb_123: { time: 100 } } });
+  });
+
+  it('disables CUB sync and hides the built-in main continue row while sync is configured', () => {
+    const host = setup(false);
+    host.sandboxGlobals.lampa_settings.account_sync = true;
+    host.emitApp({ type: 'ready' });
+    expect(host.sandboxGlobals.lampa_settings.account_sync).toBe(false);
+
+    const mainCalls: Array<Record<string, unknown>> = [{ row_name: 'continue_watch' }, { row_name: 'other' }];
+    host.Lampa.ContentRows.call('main', {}, mainCalls);
+    expect(mainCalls).toEqual([{ row_name: 'other' }]);
+    const categoryCalls: Array<Record<string, unknown>> = [{ row_name: 'continue_watch' }, { row_name: 'other' }];
+    host.Lampa.ContentRows.call('category', {}, categoryCalls);
+    expect(categoryCalls).toHaveLength(2);
+
+    change(host, 'lws_enabled', false);
+    expect(host.sandboxGlobals.lampa_settings.account_sync).toBe(true);
+    const laterCalls: Array<Record<string, unknown>> = [{ row_name: 'continue_watch' }, { row_name: 'other' }];
+    host.Lampa.ContentRows.call('main', {}, laterCalls);
+    expect(laterCalls).toHaveLength(2);
+  });
+
+  it('removes a title when the history bookmark is unchecked on a row card', () => {
+    const host = createHost({ appReady: false });
+    host.storageSet('lws_enabled', true);
+    host.storageSet('lws_backend', 'firebase');
+    host.storageSet('lws_url', 'https://fb.test');
+    host.storageSet('lws_key', 'secret');
+    const record = {
+      key: 'tmdb_123', id: 123, title: 'BB', img: 'https://img.test/bb.jpg', source: 'tmdb',
+      season: 0, episode: 0, time: 120, duration: 1000, percent: 12, completed: false,
+      hash: 'h1', component: '', card: { id: 123, title: 'BB', source: 'tmdb' },
+      updatedAt: 100, device: 'dev1',
+    };
+    const remote: Record<string, unknown> = { tmdb_123: record };
+    host.onAjax = opts => {
+      const url = new URL(opts.url);
+      const path = url.pathname.slice('/lampa_sync/secret/'.length);
+      if (opts.type === 'GET') {
+        if (path === 'profiles.json') return opts.success({ main });
+        if (path === 'meta/default.json') return opts.success('main');
+        if (path === 'history.json') return opts.success({});
+        if (path === 'history/main.json') return opts.success(remote);
+      }
+      if (opts.type === 'DELETE' && path === 'history/main/tmdb_123.json') {
+        delete remote.tmdb_123;
+        return opts.success(null);
+      }
+      throw new Error('Unexpected AJAX operation: ' + opts.type + ' ' + path);
+    };
+    vm.runInNewContext(code, host.sandboxGlobals);
+    host.emitApp({ type: 'ready' });
+    expect(host.domHas('.lwsync-row')).toBe(true);
+    const results = host.interactionLines[0].opts.results as any[];
+    expect(results).toHaveLength(1);
+    host.noty.length = 0;
+
+    host.Lampa.Favorite.listener.send('remove', { where: 'history', method: 'id', card: results[0] });
+
+    expect(host.storageGet<any>('lws_mirror_main').tmdb_123).toBeUndefined();
+    expect(host.storageGet<any>('lws_outbox') || {}).toEqual({});
+    expect(host.storageGet<any>('lws_deletes')).toEqual({});
+    expect(remote.tmdb_123).toBeUndefined();
+    expect(host.noty).toEqual(['Удалено из продолжения просмотра']);
+    expect(host.domHas('.lwsync-row')).toBe(false);
+    expect(host.ajaxCalls.filter(call => call.type === 'DELETE').map(call => call.url))
+      .toEqual([base + '/history/main/tmdb_123.json']);
   });
 });
