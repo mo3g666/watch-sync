@@ -23,7 +23,20 @@ export interface CompactCard {
   first_air_date?: string;
   number_of_seasons?: number;
   vote_average?: number;
+  img?: string;
 }
+
+export type FavoriteCategory = 'book' | 'like' | 'wath';
+
+export interface FavoriteData {
+  key: string;
+  category: FavoriteCategory;
+  card: CompactCard;
+  updatedAt: number;
+  device: string;
+}
+
+export type FavoriteDraft = Omit<FavoriteData, 'updatedAt'>;
 
 export interface Profile {
   id: string;
