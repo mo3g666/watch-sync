@@ -35,6 +35,7 @@ function setup(extra: Partial<FavoritesSyncDeps> = {}) {
   adapter.seedProfile(main);
   adapter.setDefaultRaw('main');
   const profiles = new ProfileManager(adapter, store);
+  profiles.load(() => {});
   const mirrorFor = (id: string) => new FavoriteMirror(store, id);
   const onChange = vi.fn();
   let now = 0;
@@ -108,6 +109,7 @@ describe('FavoritesSync', () => {
     expect(first.adapter.favorites.main[favoriteEntryKey('book', '42')]).toBeTruthy();
 
     const profiles = new ProfileManager(first.adapter, first.store);
+    profiles.load(() => {});
     let timerId = 100;
     const timers = new Map<number, () => void>();
     const restarted = new FavoritesSync({
