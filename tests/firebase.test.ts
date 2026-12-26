@@ -85,6 +85,10 @@ function makeFresh({ tree = {}, serverNow = 10000, indexed = true, echoTimestamp
           result = read(parts);
           break;
         case 'DELETE':
+          if (opts.headers?.['If-Match'] && opts.headers['If-Match'] !== JSON.stringify(result)) {
+            failure = { status: 412, message: 'Precondition failed' };
+            break;
+          }
           write(parts, null);
           result = null;
           break;
@@ -95,9 +99,12 @@ function makeFresh({ tree = {}, serverNow = 10000, indexed = true, echoTimestamp
       failure = { status: 400, message: 'Invalid fake REST request' };
     }
     if (failure) cb(failure);
-    else cb(null, structuredClone(result) as T);
+    else {
+      opts.onEtag?.(JSON.stringify(result));
+      cb(null, structuredClone(result) as T);
+    }
   };
-  return { adapter: new FirebaseAdapter(config, http, () => serverNow), requests };
+  return { adapter: new FirebaseAdapter(config, http, () => serverNow), requests, http };
 }
 
 runAdapterContract('firebase', () => makeFresh().adapter);
@@ -170,16 +177,21 @@ describe('Firebase REST adapter', () => {
         fresh: { ...draft, key: 'fresh', updatedAt: 101, completed: true },
         inProgress: { ...draft, key: 'inProgress', updatedAt: 50, completed: false },
       },
-      other: { expired: { ...draft, updatedAt: 80, completed: true } },
-      orphan: { stray: { ...draft, updatedAt: 200, completed: false } },
+      other: { expired: { ...draft, key: 'expired', updatedAt: 80, completed: true } },
+      orphan: { stray: { ...draft, key: 'stray', updatedAt: 200, completed: false } },
     } } });
     await call<void>(cb => adapter.cleanup(['main', 'other', 'absent'], cb));
     expect(requests.map(r => [r.method, new URL(r.url).pathname + new URL(r.url).search])).toEqual([
       ['GET', '/lampa_sync/sec/history.json?shallow=true'],
-      ['DELETE', '/lampa_sync/sec/history/orphan.json'],
+      ['GET', '/lampa_sync/sec/history/orphan.json'],
+      ['GET', '/lampa_sync/sec/profiles/orphan.json'],
+      ['GET', '/lampa_sync/sec/history/orphan/stray.json'],
+      ['DELETE', '/lampa_sync/sec/history/orphan/stray.json'],
       ['GET', '/lampa_sync/sec/history/main.json'],
+      ['GET', '/lampa_sync/sec/history/main/expired.json'],
       ['DELETE', '/lampa_sync/sec/history/main/expired.json'],
       ['GET', '/lampa_sync/sec/history/other.json'],
+      ['GET', '/lampa_sync/sec/history/other/expired.json'],
       ['DELETE', '/lampa_sync/sec/history/other/expired.json'],
       ['GET', '/lampa_sync/sec/history/absent.json'],
     ]);
@@ -252,5 +264,32 @@ describe('Firebase REST adapter', () => {
     const adapter = new FirebaseAdapter(config, http);
     await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb)))
       .rejects.toMatchObject({ status: 0, message: 'Invalid Firebase response' });
+  });
+  it.each([null, 'bad', [], { key: 'different', id: 1 }, { key: 'film' }])('rejects a malformed history child: %j', async child => {
+    const { adapter } = makeFresh({ tree: { history: { main: { film: child } } } });
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it('rejects damaged profiles instead of reporting an empty database', async () => {
+    const { adapter, requests } = makeFresh({ tree: { profiles: { main: 1 } } });
+    await expect(call<BackendState>(cb => adapter.getState(cb))).rejects.toMatchObject({ status: 0 });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not delete an updated record after receiving an older cleanup snapshot', async () => {
+    const now = LIMITS.COMPLETED_RETENTION_MS + 100;
+    const fake = makeFresh({ serverNow: now, tree: { history: { main: {
+      [draft.key]: { ...draft, completed: true, updatedAt: 99 },
+    } } } });
+    let finish!: () => void;
+    const adapter = new FirebaseAdapter(config, (opts, cb) => fake.http(opts, (err, data) => {
+      if (opts.url.endsWith('/history/main.json') && opts.method === 'GET') finish = () => cb(err, data as any);
+      else cb(err, data as any);
+    }), () => now);
+    const cleaning = call<void>(cb => adapter.cleanup(['main'], cb));
+    await call<RecordData>(cb => adapter.putRecord('main', draft.key, { ...draft, time: 200 }, cb));
+    finish();
+    await cleaning;
+    expect(await call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).toMatchObject([{ time: 200 }]);
   });
 });

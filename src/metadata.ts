@@ -65,7 +65,7 @@ function toNumber(value: unknown): number {
 
 function positiveNumber(value: unknown): number {
   const value2 = toNumber(value);
-  return value2 > 0 ? value2 : 0;
+  return value2 > 0 && value2 % 1 === 0 ? value2 : 0;
 }
 
 function tmdbImage(path: string): string | null {
@@ -135,6 +135,7 @@ export function detectEpisode(
   const origins = [d, a, c];
   let baseSeason = 0;
   let baseEpisode = 0;
+  let episodeOrigin: Record<string, any> | null = null;
   for (let i = 0; i < origins.length; i += 1) {
     const origin = origins[i];
     const season = positiveNumber(origin.season) || positiveNumber(origin.season_number);
@@ -142,6 +143,7 @@ export function detectEpisode(
     if (season > 0 || episode > 0) {
       baseSeason = season;
       baseEpisode = episode;
+      episodeOrigin = origin;
       break;
     }
   }
@@ -149,7 +151,7 @@ export function detectEpisode(
     return { season: baseSeason, episode: baseEpisode };
   }
 
-  const titles = [d.title, c.title, c.name, a.title, a.name];
+  const titles = episodeOrigin ? [episodeOrigin.title, episodeOrigin.name] : [d.title, c.title, c.name, a.title, a.name];
   for (let i = 0; i < titles.length; i += 1) {
     const title = typeof titles[i] === 'string' ? titles[i] as string : '';
     if (!title) continue;
@@ -158,7 +160,8 @@ export function detectEpisode(
       if (match) {
         const season = parseInt(match[1], 10);
         const episode = parseInt(match[2], 10);
-        if (season > 0 && episode > 0) return { season, episode };
+        if (season > 0 && episode > 0 && (!baseSeason || season === baseSeason)
+          && (!baseEpisode || episode === baseEpisode)) return { season, episode };
       }
     }
   }
@@ -288,7 +291,7 @@ export function isValidRecord(r: unknown): r is RecordData {
   if (typeof rec.key !== 'string' || rec.key.length === 0) return false;
   const id = rec.id;
   const idOk = (typeof id === 'string' && id.trim().length > 0)
-    || (typeof id === 'number' && isFinite(id));
+    || (typeof id === 'number' && isFinite(id) && id !== 0);
   if (!idOk) return false;
   if (!validTitle(rec.title)) return false;
   if (typeof rec.percent !== 'number' || !isFinite(rec.percent)) return false;

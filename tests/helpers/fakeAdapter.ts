@@ -1,4 +1,4 @@
-import type { BackendState, Callback, HttpError, Profile, RecordData, RecordDraft, StorageAdapter } from '../../src/types';
+import type { BackendState, Callback, CleanupGate, HttpError, Profile, RecordData, RecordDraft, StorageAdapter } from '../../src/types';
 
 function cloneProfile(profile: Profile): Profile {
   return { ...profile };
@@ -99,7 +99,7 @@ export class FakeAdapter implements StorageAdapter {
     cb(null);
   }
 
-  cleanup(validProfileIds: string[], cb: Callback<void>): void {
+  cleanup(validProfileIds: string[], cb: Callback<void>, _gate?: CleanupGate): void {
     if (this.fail('cleanup', cb)) return;
     const historyIds = Object.keys(this.history);
     for (let index = 0; index < historyIds.length; index += 1) {

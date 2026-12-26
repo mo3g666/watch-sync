@@ -1010,14 +1010,16 @@ describe('SyncEngine', () => {
     const realDelete = adapter.deleteRecord.bind(adapter);
     const deleteSpy = vi.spyOn(adapter, 'deleteRecord');
     let finishFirst!: () => void;
+    let lateFirst!: Callback<void>;
     deleteSpy.mockImplementationOnce((profileId, key, cb) => {
+      lateFirst = cb;
       finishFirst = () => realDelete(profileId, key, cb);
     });
 
     engine.removeActiveRecord('film');
     expect(typeof finishFirst).toBe('function');
     engine.stop();
-    engine.flushDeletions();
+    engine.start();
     expect(deleteSpy).toHaveBeenCalledTimes(1);
 
     let finishSecond!: () => void;
@@ -1025,11 +1027,11 @@ describe('SyncEngine', () => {
       finishSecond = () => realDelete(profileId, key, cb);
     });
     finishFirst();
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
-
-    engine.flushDeletions();
     expect(deleteSpy).toHaveBeenCalledTimes(2);
     expect(typeof finishSecond).toBe('function');
+    lateFirst(null);
+    expect(deletions.has('main', 'film', space)).toBe(true);
+    expect(deleteSpy).toHaveBeenCalledTimes(2);
     finishSecond();
     expect(deletions.has('main', 'film', space)).toBe(false);
   });
@@ -1165,5 +1167,122 @@ describe('SyncEngine', () => {
 
     expect(mirrorFor('main').get('stale')).not.toBeNull();
     expect(host.noty).toContain('Ошибка чтения истории');
+  });
+
+  it.each([true, false])('blocks the older PUT when local deletion cleanup fails (cloud success: %s)', success => {
+    const { engine, adapter, host, store, mirrorFor, deletions, outbox, enqueue, space } = setup();
+    adapter.seedRecord('main', record('film'));
+    engine.refresh(true);
+    expect(host.Lampa.Timeline.views['hash-film']).toBeDefined();
+    enqueue('main', 'film');
+    if (!success) adapter.injectError('deleteRecord', offline);
+    const set = store.set.bind(store);
+    const fail = vi.spyOn(store, 'set').mockImplementation((key, value) => {
+      if (key === KEYS.OUTBOX || key === KEYS.MIRROR_PREFIX + 'main') throw new Error('quota');
+      set(key, value);
+    });
+    const put = vi.spyOn(adapter, 'putRecord');
+    const del = vi.spyOn(adapter, 'deleteRecord');
+    engine.removeActiveRecord('film');
+    engine.flushOutbox(undefined, true);
+    expect(put).not.toHaveBeenCalled();
+    expect(deletions.has('main', 'film', space)).toBe(true);
+    expect(host.Lampa.Timeline.views['hash-film']).toBeUndefined();
+    expect(outbox.get('main', 'film')).not.toBeNull();
+    expect(!!adapter.history.main.film).toBe(!success);
+    if (!success) return;
+    fail.mockRestore();
+    engine.stop();
+    engine.start();
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(put).not.toHaveBeenCalled();
+    expect(adapter.history.main.film).toBeUndefined();
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(outbox.get('main', 'film')).toBeNull();
+  });
+
+  it.each(['get', 'set'] as const)('continues refresh on a storage %s failure inside a delayed DELETE callback', method => {
+    const { engine, adapter, store, mirrorFor, deletions, space } = setup();
+    adapter.seedRecord('main', record('film'));
+    deletions.add('main', 'film', space);
+    let finish!: () => void;
+    const realDelete = adapter.deleteRecord.bind(adapter);
+    const del = vi.spyOn(adapter, 'deleteRecord').mockImplementationOnce((id, key, cb) => {
+      finish = () => realDelete(id, key, cb);
+    });
+    const list = vi.spyOn(adapter, 'listHistory');
+    engine.refresh(true);
+    expect(list).not.toHaveBeenCalled();
+    const read = store.get.bind(store);
+    const write = store.set.bind(store);
+    const storage = method === 'get' ? vi.spyOn(store, 'get').mockImplementation((key, fallback) => {
+      if (key === KEYS.DELETES) throw Error('read fault');
+      return read(key, fallback);
+    }) : vi.spyOn(store, 'set').mockImplementation((key, value) => {
+      if (key === KEYS.DELETES) throw Error('write fault');
+      write(key, value);
+    });
+    expect(() => finish()).not.toThrow();
+    storage.mockRestore();
+    engine.refresh(true);
+    expect(list).toHaveBeenCalledTimes(method === 'get' ? 1 : 2);
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(deletions.has('main', 'film', space)).toBe(false);
+    expect(mirrorFor('main').get('film')).toBeNull();
+  });
+
+  it('releases the mutation slot after a synchronous throw and retries without losing the queue', () => {
+    const { engine, adapter, enqueue, outbox, fire } = setup();
+    enqueue('main', 'film');
+    vi.spyOn(adapter, 'putRecord').mockImplementationOnce(() => { throw Error('adapter interrupted'); });
+    const list = vi.spyOn(adapter, 'listHistory');
+    engine.refresh(true);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(outbox.get('main', 'film')).not.toBeNull();
+    fire(LIMITS.RETRY_DELAY_MS);
+    expect(outbox.get('main', 'film')).toBeNull();
+    expect(adapter.history.main.film).toBeDefined();
+  });
+
+  it('defers a contrary PUT after an indeterminate DELETE result and ignores its late success callback', () => {
+    const { engine, adapter, profiles, enqueue, mirrorFor, deletions, space, fire } = setup();
+    profiles.load(() => {});
+    mirrorFor('main').put(record('film'));
+    let finish!: Callback<void>;
+    vi.spyOn(adapter, 'deleteRecord').mockImplementationOnce((_id, _key, cb) => { finish = cb; });
+    const put = vi.spyOn(adapter, 'putRecord');
+    engine.removeActiveRecord('film');
+    const draft = enqueue('main', 'film');
+    deletions.remove('main', 'film', space);
+    finish({ status: 0, message: 'timeout' });
+    engine.flushOutbox(undefined, true);
+    expect(put).not.toHaveBeenCalled();
+    fire(LIMITS.RETRY_DELAY_MS);
+    finish(null);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(adapter.history.main.film).toMatchObject({ time: draft.time });
+  });
+
+  it('validates a cleanup candidate inside its slot and wakes a queued PUT without deleting it', () => {
+    const { engine, adapter, enqueue, profiles, mirrorFor } = setup();
+    profiles.load(() => {});
+    const old = { ...record('film'), completed: true };
+    adapter.seedRecord('main', old);
+    let recheck!: () => void;
+    const remove = vi.spyOn(adapter, 'deleteRecord');
+    vi.spyOn(adapter, 'cleanup').mockImplementationOnce((_ids, done, gate) => {
+      gate!({ profileId: 'main', key: 'film', updatedAt: old.updatedAt, orphan: false }, (safe, release) => {
+        recheck = () => safe() ? adapter.deleteRecord('main', 'film', release) : release(null);
+      }, done);
+    });
+    engine.refresh(true);
+    const draft = enqueue('main', 'film');
+    engine.flushOutbox(undefined, true);
+    expect(adapter.history.main.film).toMatchObject({ completed: true });
+    recheck();
+    expect(remove).not.toHaveBeenCalled();
+    engine.refresh(true);
+    expect(adapter.history.main.film).toMatchObject({ completed: false, time: draft.time });
+    expect(mirrorFor('main').get('film')).toMatchObject({ completed: false, time: draft.time, pending: false });
   });
 });

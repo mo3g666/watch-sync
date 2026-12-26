@@ -9,13 +9,13 @@ describe('connectionFingerprint', () => {
   it('isolates different backends, urls and keys without exposing the key', () => {
     const base = { enabled: true, backend: 'pocketbase' as const, url: 'https://a.test/', key: 'secret-a' };
     const fp = connectionFingerprint(base);
-    expect(fp).toMatch(/^[0-9a-f]{16}$/);
+    expect(fp).toMatch(/^[0-9a-f]{64}$/);
     expect(fp).not.toContain('secret');
     expect(connectionFingerprint({ ...base, url: 'https://a.test' })).toBe(fp);
     expect(connectionFingerprint({ ...base, url: 'https://b.test' })).not.toBe(fp);
     expect(connectionFingerprint({ ...base, key: 'secret-b' })).not.toBe(fp);
     expect(connectionFingerprint({ ...base, backend: 'firebase' })).not.toBe(fp);
-    expect(connectionFingerprint({ ...base, url: '', key: '' })).toMatch(/^[0-9a-f]{16}$/);
+    expect(connectionFingerprint({ ...base, url: '', key: '' })).toMatch(/^[0-9a-f]{64}$/);
   });
 });
 
@@ -169,6 +169,6 @@ describe('Deletions', () => {
 
   it('defines a usable fingerprint for the default config', () => {
     createHost();
-    expect(connectionFingerprint(getConfig())).toMatch(/^[0-9a-f]{16}$/);
+    expect(connectionFingerprint(getConfig())).toMatch(/^[0-9a-f]{64}$/);
   });
 });

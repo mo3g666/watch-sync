@@ -2,10 +2,21 @@ import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
 import { log } from '../log';
-import type { AdapterConfig, BackendState, Callback, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
+import { isValidRecord } from '../metadata';
+import type { AdapterConfig, BackendState, Callback, CleanupGate, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 type Nodes<T> = Record<string, T | null>;
 type StoredRecord = Omit<RecordData, 'key'> & { key?: string | null };
+
+const invalidResponse = { status: 0, message: 'Invalid Firebase response' };
+
+function dictionary(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function pathId(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && !/[.$#\[\]/\x00-\x1f\x7f]/.test(value);
+}
 
 function keys(nodes: object | null | undefined): string[] {
   return nodes && typeof nodes === 'object' ? Object.keys(nodes) : [];
@@ -28,13 +39,22 @@ function inOrder(items: string[], visit: (item: string, next: Callback<void>) =>
   next(null);
 }
 
-function historyList(nodes: Nodes<StoredRecord> | null | undefined, limit: number): RecordData[] {
+function historyRecord(key: string, raw: unknown): RecordData | null {
+  if (!pathId(key) || !dictionary(raw) || (raw.key != null && raw.key !== key)) return null;
+  const record = { ...raw, key };
+  return isValidRecord(record) ? record : null;
+}
+
+function historyList(nodes: Nodes<StoredRecord> | null | undefined): RecordData[] | null {
+  if (nodes !== null && !dictionary(nodes)) return null;
   const records: RecordData[] = [];
-  if (nodes) keys(nodes).forEach(key => {
-    const record = nodes[key];
-    if (record && typeof record === 'object') records.push({ ...record, key: record.key ?? key });
-  });
-  return records.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+  const ids = keys(nodes);
+  for (let i = 0; nodes && i < ids.length; i += 1) {
+    const record = historyRecord(ids[i], nodes[ids[i]]);
+    if (!record) return null;
+    records.push(record);
+  }
+  return records;
 }
 
 export class FirebaseAdapter implements StorageAdapter {
@@ -46,7 +66,8 @@ export class FirebaseAdapter implements StorageAdapter {
     this.base = key === null ? null : config.url.replace(/\/+$/, '') + '/lampa_sync/' + key;
   }
 
-  private request<T>(method: HttpRequestOptions['method'], parts: string[], cb: Callback<T>, query = '', data?: unknown): void {
+  private request<T>(method: HttpRequestOptions['method'], parts: string[], cb: Callback<T>, query = '', data?: unknown,
+    headers?: HttpRequestOptions['headers'], onEtag?: HttpRequestOptions['onEtag']): void {
     const path = encodePath(parts);
     if (this.base === null || path === null) {
       cb({ status: 0, message: 'Invalid Firebase path' });
@@ -54,20 +75,29 @@ export class FirebaseAdapter implements StorageAdapter {
     }
     const opts: HttpRequestOptions = { method, url: this.base + '/' + path + '.json' + query };
     if (data !== undefined) opts.data = data;
+    if (headers) opts.headers = headers;
+    if (onEtag) opts.onEtag = onEtag;
     this.http<T>(opts, cb);
   }
 
   getState(cb: Callback<BackendState>): void {
     this.request<Nodes<Profile> | null>('GET', ['profiles'], (err, nodes) => {
       if (err) return cb(err);
+      if (nodes !== null && !dictionary(nodes)) return cb(invalidResponse);
       const profiles: Profile[] = [];
-      if (nodes) keys(nodes).forEach(key => {
+      const ids = keys(nodes);
+      for (let i = 0; nodes && i < ids.length; i += 1) {
+        const key = ids[i];
         const profile = nodes[key];
-        if (profile && typeof profile === 'object') profiles.push({ ...profile, id: profile.id || key });
-      });
+        if (!pathId(key) || !dictionary(profile) || (profile.id !== undefined && profile.id !== key)
+          || typeof profile.name !== 'string' || typeof profile.avatar !== 'string'
+          || typeof profile.createdAt !== 'number' || !isFinite(profile.createdAt)) return cb(invalidResponse);
+        profiles.push({ ...profile, id: key });
+      }
       this.request<string | null>('GET', ['meta', 'default'], (defaultErr, id) => {
         if (defaultErr) return cb(defaultErr);
-        cb(null, { profiles, defaultProfileId: id ?? null });
+        if (id !== null && !pathId(id)) return cb(invalidResponse);
+        cb(null, { profiles, defaultProfileId: id });
       });
     });
   }
@@ -91,10 +121,9 @@ export class FirebaseAdapter implements StorageAdapter {
     const path = ['history', profileId];
     const finish: Callback<Nodes<StoredRecord> | null> = (err, nodes) => {
       if (err) return cb(err);
-      if (nodes !== null && (typeof nodes !== 'object' || Array.isArray(nodes))) {
-        return cb({ status: 0, message: 'Invalid Firebase response' });
-      }
-      cb(null, historyList(nodes, limit));
+      const records = historyList(nodes);
+      if (!records) return cb(invalidResponse);
+      cb(null, records.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit));
     };
     this.request<Nodes<StoredRecord> | null>('GET', path, (err, nodes) => {
       if (err && err.status === 400) {
@@ -111,8 +140,14 @@ export class FirebaseAdapter implements StorageAdapter {
     const data = { ...record, updatedAt: { '.sv': 'timestamp' } };
     this.request<RecordData | null>('PUT', path, (err, saved) => {
       if (err) return cb(err);
-      if (saved && typeof saved.updatedAt === 'number') return cb(null, saved);
-      this.request('GET', path, cb);
+      const parsed = historyRecord(key, saved);
+      if (parsed) return cb(null, parsed);
+      this.request('GET', path, (readErr, data) => {
+        if (readErr) return cb(readErr);
+        const confirmed = historyRecord(key, data);
+        if (!confirmed) return cb(invalidResponse);
+        cb(null, confirmed);
+      });
     }, '', data);
   }
 
@@ -120,25 +155,49 @@ export class FirebaseAdapter implements StorageAdapter {
     this.request('DELETE', ['history', profileId, key], err => cb(err));
   }
 
-  cleanup(validProfileIds: string[], cb: Callback<void>): void {
+  cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void {
     const cutoff = this.now() - LIMITS.COMPLETED_RETENTION_MS;
+    const guard: CleanupGate = gate || ((_candidate, run, done) => run(() => true, done));
     this.request<Nodes<true> | null>('GET', ['history'], (err, nodes) => {
       if (err) return cb(err);
-      const orphans = keys(nodes).filter(id => validProfileIds.indexOf(id) === -1);
-      inOrder(orphans, (id, next) => this.request('DELETE', ['history', id], deleteErr => next(deleteErr)), orphanErr => {
-        if (orphanErr) return cb(orphanErr);
-        inOrder(validProfileIds, (id, nextProfile) => {
-          this.request<Nodes<StoredRecord> | null>('GET', ['history', id], (readErr, history) => {
-            if (readErr) return nextProfile(readErr);
-            if (!history) return nextProfile(null);
-            const expired = keys(history).filter(key => {
-              const record = history[key];
-              return !!record && record.completed === true && typeof record.updatedAt === 'number' && record.updatedAt < cutoff;
-            });
-            inOrder(expired, (key, nextRecord) => this.deleteRecord(id, key, nextRecord), nextProfile);
+      const ids = keys(nodes);
+      if ((nodes !== null && !dictionary(nodes)) || ids.some(id => !pathId(id) || nodes?.[id] !== true)) return cb(invalidResponse);
+      const orphans = ids.filter(id => validProfileIds.indexOf(id) === -1);
+      inOrder(orphans.concat(validProfileIds), (id, nextProfile) => {
+        const orphan = orphans.indexOf(id) !== -1;
+        this.request<Nodes<StoredRecord> | null>('GET', ['history', id], (readErr, history) => {
+          if (readErr) return nextProfile(readErr);
+          const records = historyList(history);
+          if (!records) return nextProfile(invalidResponse);
+          const candidates: Record<string, RecordData> = Object.create(null);
+          records.forEach(record => {
+            if (orphan || (record.completed && record.updatedAt < cutoff)) candidates[record.key] = record;
           });
-        }, cb);
-      });
+          inOrder(Object.keys(candidates), (key, next) => {
+            const candidate = candidates[key];
+            guard({ profileId: id, key, updatedAt: candidate.updatedAt, orphan }, (safe, done) => {
+              const path = ['history', id, key];
+              const removeIfUnchanged = (): void => {
+                let etag: string | null = null;
+                this.request('GET', path, (currentErr, raw) => {
+                  if (currentErr) return done(currentErr);
+                  if (raw === null) return done(null);
+                  const record = historyRecord(key, raw);
+                  if (!record) return done(invalidResponse);
+                  if (!etag || !safe() || JSON.stringify(record) !== JSON.stringify(candidate)
+                    || (!orphan && (!record.completed || record.updatedAt >= cutoff))) return done(null);
+                  this.request('DELETE', path, deleteErr => done(deleteErr?.status === 412 ? null : deleteErr), '', undefined, { 'If-Match': etag });
+                }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
+              };
+              if (!orphan) return removeIfUnchanged();
+              this.request('GET', ['profiles', id], (profileErr, profile) => {
+                if (profileErr || profile !== null) return done(profileErr);
+                removeIfUnchanged();
+              });
+            }, next);
+          }, nextProfile);
+        });
+      }, cb);
     }, '?shallow=true');
   }
 

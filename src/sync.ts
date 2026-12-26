@@ -3,14 +3,15 @@ import { t } from './i18n';
 import { applyProfileHistory } from './lampaHistory';
 import { log } from './log';
 import { mergeCloudRecords, reconcileCloudRecords } from './merge';
+import { isValidRecord } from './metadata';
 import type { TimelineUpdateParams } from './merge';
-import type { Deletions } from './deletions';
+import type { DeletionEntry, DeletionIntent, Deletions } from './deletions';
 import type { MirrorStore } from './mirror';
 import type { Outbox } from './outbox';
 import type { ProfileManager } from './profiles';
 import { applyProfileTimeline, deleteTimelineSnapshot, switchTimelineProfile } from './snapshots';
 import { connectionFingerprint } from './space';
-import type { Callback, KeyValueStore, MirrorRecord, PluginConfig, Profile, StorageAdapter } from './types';
+import type { Callback, CleanupGate, HttpError, KeyValueStore, MirrorRecord, PluginConfig, Profile, RecordData, StorageAdapter } from './types';
 
 export interface SyncDeps {
   adapter: StorageAdapter;
@@ -25,6 +26,7 @@ export interface SyncDeps {
   onChange: () => void;
   onProfileSwitched?: () => void;
   onProfileFallback?: (deletedId: string, defaultId: string) => void;
+  onRecordRemoved?: (key: string) => void;
   onPlayerDestroyedRefresh?: () => void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => number;
@@ -53,7 +55,7 @@ function defaultClearTimer(id: number): void {
 }
 
 function entryKey(profileId: string, key: string): string {
-  return profileId + '\0' + key;
+  return JSON.stringify([profileId, key]);
 }
 
 export class SyncEngine {
@@ -64,14 +66,18 @@ export class SyncEngine {
   private retryTimerId: number | null = null;
   private queued: Record<string, number | undefined> = {};
   private readonly lastFlushAt: Record<string, number | undefined> = {};
-  private readonly inFlight: Record<string, number | undefined> = {};
-  private readonly inFlightDeletes: Record<string, number | undefined> = {};
+  private readonly slots: Record<string, number | undefined> = {};
+  private readonly waiting: Record<string, boolean | undefined> = {};
+  private readonly uncertainUntil: Record<string, number | undefined> = {};
+  private readonly deleteAcks: Record<string, number | undefined> = {};
+  private running = true;
   private deleteErrorNotified = false;
   private mutationSeq = 0;
   private tombstones: Record<string, number> = {};
   private localWrites: Record<string, number> = {};
   private lastPullAt: number | null = null;
   private pulling = false;
+  private cleaning = false;
   private readonly pendingRemovals: string[] = [];
   private pendingTimelineLoad: { activeId: string; deletedId: string | null } | null = null;
   private saveErrorNotified = false;
@@ -90,8 +96,10 @@ export class SyncEngine {
   }
 
   stop(): void {
+    this.running = false;
     this.stopVersion += 1;
     this.pulling = false;
+    this.cleaning = false;
     this.pendingRemovals.length = 0;
     this.pendingTimelineLoad = null;
     this.deleteErrorNotified = false;
@@ -116,6 +124,10 @@ export class SyncEngine {
       this.deps.onChange();
       return;
     }
+    this.running = true;
+    // Replay the cached profile even if the first request cannot reach the server.
+    const activeId = this.deps.profiles.getActiveId();
+    this.runPullStep(this.stopVersion, () => this.applyActiveProfileState(activeId));
     const self = this;
     this.refresh(true);
     this.timerId = this.setTimer(function () { self.refresh(true); }, LIMITS.PULL_INTERVAL_MS);
@@ -123,7 +135,7 @@ export class SyncEngine {
 
   refresh(force?: boolean): void {
     const deps = this.deps;
-    if (!isEnabled(deps.getConfig()) || this.pulling) return;
+    if (!this.running || !isEnabled(deps.getConfig()) || this.pulling) return;
     const now = this.now();
     if (!force && this.lastPullAt !== null && now - this.lastPullAt < LIMITS.THROTTLE_MS) return;
     this.lastPullAt = now;
@@ -138,6 +150,7 @@ export class SyncEngine {
         }
         return;
       }
+      if (!isEnabled(deps.getConfig())) { this.pulling = false; return; }
       this.pullErrorNotified = false;
       const activeId = deps.profiles.getActiveId();
       const profileIds = deps.profiles.getProfiles().map(profile => profile.id);
@@ -169,120 +182,84 @@ export class SyncEngine {
         deps.notify(t('sync.profileDeleted', { name: profile ? profile.name : activeId }));
         if (deps.onProfileSwitched) deps.onProfileSwitched();
       }
-      deps.adapter.cleanup(profileIds, () => {});
+      this.cleanup(profileIds, version);
       this.flushDeletions(() => this.flushOutbox(() => this.runPullStep(version, () => this.pullHistory(version)), force));
     })));
   }
 
   queueFlush(profileId: string, key: string): void {
-    this.scheduleQueuedFlush(entryKey(profileId, key), LIMITS.SAVE_DEBOUNCE_MS);
+    this.scheduleQueuedFlush(this.slotKey(connectionFingerprint(this.deps.getConfig()), profileId, key), LIMITS.SAVE_DEBOUNCE_MS);
   }
 
   flushDeletions(cb?: () => void): void {
     const deps = this.deps;
     const space = connectionFingerprint(deps.getConfig());
-    const hasProfile = (id: string): boolean => deps.profiles.getProfiles().some(profile => profile.id === id);
-    const entries = deps.deletions.entries(space)
-      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)])
-      .filter(entry => !this.inFlight[entryKey(entry.profileId, entry.key)]);
-    const version = this.stopVersion;
-    let index = 0;
-    const next = (): void => {
-      while (index < entries.length) {
-        const entry = entries[index++];
-        if (!hasProfile(entry.profileId)) continue;
-        const token = entryKey(entry.profileId, entry.key);
-        if (this.inFlightDeletes[token]) continue;
-        if (this.inFlight[token]) continue;
-        if (!deps.deletions.has(entry.profileId, entry.key, space)) continue;
-        const opId = ++this.opSeq;
-        this.inFlightDeletes[token] = opId;
-        deps.adapter.deleteRecord(entry.profileId, entry.key, err => {
-          if (this.inFlightDeletes[token] === opId) delete this.inFlightDeletes[token];
-          if (version !== this.stopVersion) return;
-          if (!hasProfile(entry.profileId)) {
-            next();
-            return;
-          }
-          const stillDeleting = deps.deletions.has(entry.profileId, entry.key, space);
-          let flushNewDraft = false;
-          if (err) {
-            if (stillDeleting) {
-              this.scheduleRetry();
-              if (!this.deleteErrorNotified) {
-                this.deleteErrorNotified = true;
-                deps.notify(t('sync.deleteError'));
-              }
-            } else if (deps.outbox.get(entry.profileId, entry.key)) {
-              flushNewDraft = true;
-            }
-          } else {
-            this.deleteErrorNotified = false;
-            if (stillDeleting) {
-              try {
-                deps.outbox.remove(entry.profileId, entry.key);
-              } catch {
-                log('Warning: outbox cleanup failed after deletion');
-              }
-              try {
-                deps.mirrorFor(entry.profileId).remove(entry.key);
-              } catch {
-                log('Warning: mirror cleanup failed after deletion');
-              }
-              try {
-                deps.deletions.remove(entry.profileId, entry.key, space);
-              } catch {
-                log('Warning: pending deletion ack write failed');
-              }
-            } else if (deps.outbox.get(entry.profileId, entry.key)) {
-              // The user started watching again while DELETE was in flight.
-              flushNewDraft = true;
-            }
-          }
-          next();
-          if (flushNewDraft && version === this.stopVersion) this.flushOutbox();
-        });
-        return;
+    this.runQueue(space, () => deps.deletions.entries(space), (entry, next) => {
+      const { profileId, key } = entry;
+      if (!this.profile(profileId)) return false;
+      const token = this.slotKey(space, profileId, key);
+      if (this.blocked(token)) return false;
+      const intent = deps.deletions.get(profileId, key, space);
+      if (!intent || intent.cleared) return false;
+      const acknowledged = this.isAcknowledged(entry, intent);
+      const replayed = this.replay(entry, intent);
+      if (intent.replacement || acknowledged) {
+        if (intent.replacement && replayed && profileId === deps.profiles.getActiveId()) {
+          this.applyActiveProfileState(profileId);
+          deps.onChange();
+        }
+        return false;
       }
-      if (cb) cb();
-    };
-    next();
+      this.runSlot<void>(entry, done => deps.adapter.deleteRecord(profileId, key, done), err => {
+        // Persist the proof before reading any other local state that can fail.
+        if (!err) {
+          this.deleteAcks[token] = intent.stamp;
+          this.deleteErrorNotified = false;
+          try { deps.store.set(this.ackKey(entry), intent.stamp); } catch { this.scheduleRetry(); }
+        }
+        const current = deps.deletions.get(profileId, key, space);
+        if (!current || current.stamp !== intent.stamp || current.replacement) return true;
+        if (err) {
+          if (!this.deleteErrorNotified) {
+            this.deleteErrorNotified = true;
+            deps.notify(t('sync.deleteError'));
+          }
+        } else {
+          try { deps.deletions.update(profileId, key, space, { ...current, acknowledged: true }); }
+          catch { this.scheduleRetry(); }
+          this.replay(entry, { ...current, acknowledged: true });
+        }
+        return false;
+      }, next);
+      return true;
+    }, cb);
   }
 
-  removeActiveRecord(key: string, profileId?: string): void {
+  removeActiveRecord(key: string, profileId?: string, originSpace?: string): void {
     if (typeof key !== 'string' || key.length === 0) return;
     const deps = this.deps;
     const activeId = deps.profiles.getActiveId();
     if (typeof activeId !== 'string' || activeId.length === 0) return;
     if (typeof profileId === 'string' && profileId !== activeId) return;
-    const mirror = deps.mirrorFor(activeId);
-    if (!mirror.get(key)) return;
     const space = connectionFingerprint(deps.getConfig());
+    if (originSpace !== undefined && originSpace !== space) return;
     try {
-      deps.deletions.add(activeId, key, space);
+      const previous = deps.mirrorFor(activeId).get(key);
+      if (!previous || deps.deletions.has(activeId, key, space)) return;
+      deps.deletions.add(activeId, key, space, previous);
     } catch (error) {
       log('Warning: pending deletion write failed', error);
       return;
     }
     this.mutationSeq += 1;
     this.tombstones[entryKey(activeId, key)] = this.mutationSeq;
-    try {
-      deps.outbox.remove(activeId, key);
-    } catch (error) {
-      log('Warning: outbox cleanup failed on removal', error);
-    }
-    try {
-      mirror.remove(key);
-    } catch (error) {
-      log('Warning: mirror cleanup failed on removal', error);
-    }
+    if (deps.onRecordRemoved) deps.onRecordRemoved(key);
     const enabled = isEnabled(deps.getConfig());
-    if (enabled) {
-      try {
-        this.applyActiveProfileState(activeId);
-      } catch (error) {
-        log('Warning: active profile update failed on removal', error);
-      }
+    try {
+      if (enabled) this.applyActiveProfileState(activeId);
+      else this.applyPendingDeletions(activeId, space);
+    } catch {
+      log('Warning: active profile update failed on removal');
     }
     deps.onChange();
     deps.notify(t('row.removed'));
@@ -291,96 +268,53 @@ export class SyncEngine {
 
   flushOutbox(cb?: () => void, force?: boolean): void {
     const deps = this.deps;
-    const hasProfile = (id: string): boolean => deps.profiles.getProfiles().some(profile => profile.id === id);
-    const entries = deps.outbox.entries()
-      .filter(entry => !this.inFlight[entryKey(entry.profileId, entry.key)])
-      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)]);
-    const version = this.stopVersion;
-    let index = 0;
-    const next = (): void => {
-      while (index < entries.length) {
-        const entry = entries[index++];
-        if (!hasProfile(entry.profileId)) continue;
-        const token = entryKey(entry.profileId, entry.key);
-        if (this.inFlight[token]) continue;
-        if (this.inFlightDeletes[token]) continue;
-        // Another flush may have saved or replaced this draft while this loop waited.
-        const sent = deps.outbox.get(entry.profileId, entry.key);
-        if (!sent) continue;
-        const previous = this.lastFlushAt[token];
-        const now = this.now();
-        if (!force && previous !== undefined && now - previous < LIMITS.SAVE_DEBOUNCE_MS) {
-          if (version === this.stopVersion) {
-            this.scheduleQueuedFlush(token, Math.max(0, LIMITS.SAVE_DEBOUNCE_MS - (now - previous)));
-          }
-          continue;
-        }
-        this.lastFlushAt[token] = now;
-        const opId = ++this.opSeq;
-        this.inFlight[token] = opId;
-        deps.adapter.putRecord(entry.profileId, entry.key, sent, (err, saved) => {
-          if (this.inFlight[token] === opId) delete this.inFlight[token];
-          if (version !== this.stopVersion) return;
-          if (!hasProfile(entry.profileId)) {
-            next();
-            return;
-          }
-          let needsFollowUp = false;
-          if (err || !saved) {
-            if (version === this.stopVersion) this.scheduleRetry();
-            if (!this.saveErrorNotified) {
-              this.saveErrorNotified = true;
-              deps.notify(t('sync.saveError'));
-            }
-          } else {
-            this.saveErrorNotified = false;
-            try {
-              const space = connectionFingerprint(deps.getConfig());
-              const current = deps.outbox.get(entry.profileId, entry.key);
-              const deleting = deps.deletions.has(entry.profileId, entry.key, space);
-              if (deleting) {
-                try {
-                  deps.outbox.remove(entry.profileId, entry.key);
-                } catch {
-                  log('Warning: outbox cleanup failed after upload during deletion');
-                }
-              } else if (!current || JSON.stringify(sent) === JSON.stringify(current)) {
-                try {
-                  deps.outbox.remove(entry.profileId, entry.key);
-                } catch {
-                  log('Warning: outbox cleanup failed after save');
-                }
-                try {
-                  const mirror = deps.mirrorFor(entry.profileId);
-                  if (!mirror.get(entry.key) || mirror.get(entry.key)?.started !== true) {
-                    mirror.put({ ...saved, pending: false });
-                    mirror.prune(LIMITS.MIRROR_LIMIT);
-                    this.mutationSeq += 1;
-                    this.localWrites[token] = this.mutationSeq;
-                  }
-                } catch {
-                  log('Warning: mirror write failed after saving progress');
-                }
-              } else {
-                needsFollowUp = true;
-              }
-              deps.onChange();
-            } catch (error) {
-              log('Warning: outbox confirmation failed', error);
-            }
-          }
-          if (needsFollowUp && version === this.stopVersion) this.queueFlush(entry.profileId, entry.key);
-          if (version === this.stopVersion) {
-            const space = connectionFingerprint(deps.getConfig());
-            if (deps.deletions.has(entry.profileId, entry.key, space)) this.flushDeletions();
-          }
-          next();
-        });
-        return;
+    const space = connectionFingerprint(deps.getConfig());
+    this.runQueue(space, () => deps.outbox.entries().filter(entry => !deps.deletions.has(entry.profileId, entry.key, space)), (entry, next) => {
+      const { profileId, key } = entry;
+      if (!this.profile(profileId)) return false;
+      const token = this.slotKey(space, profileId, key);
+      if (this.blocked(token)) return false;
+      const sent = deps.outbox.get(profileId, key);
+      if (!sent || deps.deletions.has(profileId, key, space)) return false;
+      const previous = this.lastFlushAt[token];
+      const now = this.now();
+      if (!force && previous !== undefined && now - previous < LIMITS.SAVE_DEBOUNCE_MS) {
+        this.scheduleQueuedFlush(token, LIMITS.SAVE_DEBOUNCE_MS - (now - previous));
+        return false;
       }
-      if (cb) cb();
-    };
-    next();
+      this.lastFlushAt[token] = now;
+      this.runSlot<RecordData>({ profileId, key, space }, done => deps.adapter.putRecord(profileId, key, sent, done), (err, saved) => {
+        if (deps.deletions.has(profileId, key, space)) return true;
+        if (err || !saved) {
+          this.scheduleRetry();
+          if (!this.saveErrorNotified) {
+            this.saveErrorNotified = true;
+            deps.notify(t('sync.saveError'));
+          }
+          return false;
+        }
+        this.saveErrorNotified = false;
+        const current = deps.outbox.get(profileId, key);
+        if (current && JSON.stringify(sent) !== JSON.stringify(current)) {
+          this.queueFlush(profileId, key);
+          return false;
+        }
+        const mirror = deps.mirrorFor(profileId);
+        this.localWrites[entryKey(profileId, key)] = ++this.mutationSeq;
+        try {
+          if (mirror.get(key)?.started !== true) {
+            mirror.put({ ...saved, pending: false });
+            mirror.prune(LIMITS.MIRROR_LIMIT);
+          }
+        } catch {
+          log('Warning: acknowledged progress could not be mirrored');
+        }
+        deps.outbox.remove(profileId, key);
+        deps.onChange();
+        return false;
+      }, next);
+      return true;
+    }, cb);
   }
 
   switchProfile(id: string): boolean {
@@ -402,9 +336,9 @@ export class SyncEngine {
   cleanupLocalProfile(id: string): void {
     const space = connectionFingerprint(this.deps.getConfig());
     this.deps.outbox.removeProfile(id);
-    this.deps.deletions.removeProfile(id, space);
     this.deps.store.remove(KEYS.MIRROR_PREFIX + id);
     deleteTimelineSnapshot(this.deps.store, id);
+    this.deps.deletions.removeProfile(id, space);
   }
 
   private runPullStep(version: number, step: () => void): void {
@@ -417,6 +351,124 @@ export class SyncEngine {
     }
   }
 
+  private profile(id: string): Profile | undefined {
+    return this.deps.profiles.getProfiles().filter(profile => profile.id === id)[0];
+  }
+
+  private current(space: string): boolean {
+    const config = this.deps.getConfig();
+    return this.running && isEnabled(config) && space === connectionFingerprint(config);
+  }
+
+  private slotKey(space: string, profileId: string, key: string): string {
+    return space + entryKey(profileId, key);
+  }
+
+  private cleanup(profileIds: string[], version: number): void {
+    if (this.cleaning) return;
+    const deps = this.deps;
+    const space = connectionFingerprint(deps.getConfig());
+    const scanSeq = this.mutationSeq;
+    const incarnations: Record<string, number | undefined> = Object.create(null);
+    deps.profiles.getProfiles().forEach(profile => { incarnations[profile.id] = profile.createdAt; });
+    const gate: CleanupGate = (candidate, run, done) => {
+      const { profileId, key, orphan, updatedAt } = candidate;
+      const origin = incarnations[profileId];
+      const safe = (): boolean => {
+        try {
+          if (version !== this.stopVersion || !this.current(space) || this.profile(profileId)?.createdAt !== origin
+            || (origin === undefined) !== orphan) return false;
+          if (deps.deletions.has(profileId, key, space) || deps.outbox.get(profileId, key)) return false;
+          const local = deps.mirrorFor(profileId).get(key);
+          const writes = this.localWrites[entryKey(profileId, key)] || 0;
+          return writes <= scanSeq && (!local || (!local.pending && !local.started && local.updatedAt <= updatedAt));
+        } catch { return false; }
+      };
+      if (!safe() || this.blocked(this.slotKey(space, profileId, key))) return done(null);
+      let outcome: HttpError | null = null;
+      this.runSlot<void>({ space, profileId, key }, release => run(safe, err => {
+        outcome = err;
+        release(err);
+      }), () => false, () => done(outcome));
+    };
+    this.cleaning = true;
+    const finish = (): void => { if (version === this.stopVersion) this.cleaning = false; };
+    try { deps.adapter.cleanup(profileIds, finish, gate); } catch { finish(); }
+  }
+
+  private blocked(token: string): boolean {
+    if (this.slots[token] !== undefined) {
+      this.waiting[token] = true;
+      return true;
+    }
+    const until = this.uncertainUntil[token];
+    if (until !== undefined && this.now() < until) {
+      this.scheduleRetry();
+      return true;
+    }
+    delete this.uncertainUntil[token];
+    return false;
+  }
+
+  private runQueue<T>(space: string, read: () => T[], visit: (entry: T, next: () => void) => boolean, cb?: () => void): void {
+    const version = this.stopVersion;
+    let entries: T[] | undefined;
+    let index = 0;
+    const next = (): void => {
+      if (version !== this.stopVersion) return;
+      try {
+        if (this.current(space)) {
+          if (!entries) entries = read();
+          while (index < entries.length) if (visit(entries[index++], next)) return;
+        }
+      } catch {
+        log('Warning: local sync queue could not be processed');
+        this.scheduleRetry();
+      }
+      if (cb) this.runPullStep(version, cb);
+    };
+    next();
+  }
+
+  private runSlot<T>(entry: DeletionEntry, send: (done: Callback<T>) => void,
+    settle: (err: HttpError | null, data?: T) => boolean, next: () => void): void {
+    const { space, profileId, key } = entry;
+    const token = this.slotKey(space, profileId, key);
+    const version = this.stopVersion;
+    const origin = this.profile(profileId)?.createdAt;
+    const op = ++this.opSeq;
+    this.slots[token] = op;
+    const done: Callback<T> = (err, data) => {
+      if (this.slots[token] !== op) return;
+      let wake = version !== this.stopVersion;
+      try {
+        // A timeout/disconnect is not proof of ordering. Defer a contrary
+        // operation to retry; this is a grace period, not a server fence.
+        if (err?.status === 0) this.uncertainUntil[token] = this.now() + LIMITS.RETRY_DELAY_MS;
+        if (this.current(space)) {
+          if (err) this.scheduleRetry();
+          if (version === this.stopVersion && this.profile(profileId)?.createdAt === origin) wake = settle(err, data);
+        }
+      } catch {
+        log('Warning: sync mutation confirmation could not be applied');
+        if (this.current(space)) this.scheduleRetry();
+      } finally {
+        wake = wake || !!this.waiting[token];
+        delete this.waiting[token];
+        delete this.slots[token];
+        try { next(); } finally {
+          if (wake && this.current(space)) {
+            if (err) this.scheduleRetry();
+            else this.flushDeletions(() => {
+              if (this.queued[token] === undefined) this.flushOutbox();
+            });
+          }
+        }
+      }
+    };
+    try { send(done); } catch { done({ status: 0, message: 'Sync mutation interrupted' }); }
+  }
+
   private mirrorRecords(profileId: string): MirrorRecord[] {
     const records = this.deps.mirrorFor(profileId).all();
     return Object.keys(records).map(key => records[key]);
@@ -426,17 +478,35 @@ export class SyncEngine {
     const deps = this.deps;
     deps.deletions.entries(space).forEach(entry => {
       if (entry.profileId !== profileId) return;
-      try {
-        deps.outbox.remove(profileId, entry.key);
-      } catch {
-        log('Warning: outbox cleanup failed while replaying deletion');
-      }
-      try {
-        deps.mirrorFor(profileId).remove(entry.key);
-      } catch {
-        log('Warning: mirror cleanup failed while replaying deletion');
-      }
+      const intent = deps.deletions.get(profileId, entry.key, space);
+      if (intent) this.replay(entry, intent);
     });
+  }
+
+  private ackKey(entry: DeletionEntry): string {
+    return 'lws_ack_' + this.slotKey(entry.space, entry.profileId, entry.key);
+  }
+
+  private isAcknowledged(entry: DeletionEntry, intent: DeletionIntent): boolean {
+    return !!intent.acknowledged || this.deleteAcks[this.slotKey(entry.space, entry.profileId, entry.key)] === intent.stamp
+      || this.deps.store.get(this.ackKey(entry), 0) === intent.stamp;
+  }
+
+  private replay(entry: DeletionEntry, intent: DeletionIntent): boolean {
+    const deps = this.deps;
+    try {
+      const acknowledged = this.isAcknowledged(entry, intent);
+      deps.deletions.replay(entry, { ...intent, acknowledged }, deps.outbox, deps.mirrorFor(entry.profileId));
+      if (acknowledged || intent.replacement) {
+        deps.store.remove(this.ackKey(entry));
+        delete this.deleteAcks[this.slotKey(entry.space, entry.profileId, entry.key)];
+      }
+      return true;
+    } catch {
+      log('Warning: sync intent still needs local replay');
+      if (this.current(entry.space)) this.scheduleRetry();
+      return false;
+    }
   }
 
   private pendingDeletionKeys(profileId: string, space: string): string[] {
@@ -446,6 +516,7 @@ export class SyncEngine {
   }
 
   private applyActiveProfileState(profileId: string): void {
+    if (!isEnabled(this.deps.getConfig())) return;
     const space = connectionFingerprint(this.deps.getConfig());
     this.applyPendingDeletions(profileId, space);
     const pendingKeys = this.pendingDeletionKeys(profileId, space);
@@ -466,7 +537,7 @@ export class SyncEngine {
     deps.adapter.listHistory(activeId, LIMITS.HISTORY_LIMIT, (err, records) => this.runPullStep(version, () => {
       try {
         if (err) deps.notify(t('sync.historyReadError'));
-        else if (!Array.isArray(records)) deps.notify(t('sync.historyReadError'));
+        else if (!Array.isArray(records) || records.some(record => !isValidRecord(record))) deps.notify(t('sync.historyReadError'));
         else if (deps.profiles.getProfiles().some(profile => profile.id === activeId)) {
           const mirror = deps.mirrorFor(activeId);
           const isDeleting = (profileId: string, key: string): boolean => {
@@ -486,9 +557,9 @@ export class SyncEngine {
             outbox: deps.outbox,
             isDeleting,
             timeline: {
-              update(params: TimelineUpdateParams): void {
+              update: (params: TimelineUpdateParams): void => {
                 // A response for the old profile must not update the new live Timeline.
-                if (deps.profiles.getActiveId() !== activeId) return;
+                if (!this.current(space) || deps.profiles.getActiveId() !== activeId) return;
                 const timeline = typeof Lampa !== 'undefined' && Lampa ? Lampa.Timeline : null;
                 if (timeline && typeof timeline.update === 'function') timeline.update(params);
               },
@@ -540,19 +611,23 @@ export class SyncEngine {
       if (id === undefined) return;
       delete self.queued[token];
       self.clearTimer(id);
-      self.flushOutbox(undefined, true);
+      self.flushDeletions(() => self.flushOutbox(undefined, true));
     }, delay);
   }
 
   private scheduleRetry(): void {
-    if (this.retryTimerId !== null) return;
+    if (!this.running || !isEnabled(this.deps.getConfig()) || this.retryTimerId !== null) return;
     const self = this;
     this.retryTimerId = this.setTimer(function () {
       const id = self.retryTimerId;
       if (id === null) return;
       self.retryTimerId = null;
       self.clearTimer(id);
-      self.flushDeletions(() => self.flushOutbox(undefined, true));
+      self.flushDeletions(() => self.flushOutbox(() => {
+        if (!isEnabled(self.deps.getConfig())) return;
+        self.applyActiveProfileState(self.deps.profiles.getActiveId());
+        self.deps.onChange();
+      }, true));
     }, LIMITS.RETRY_DELAY_MS);
   }
 }

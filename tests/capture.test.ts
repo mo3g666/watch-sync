@@ -296,7 +296,7 @@ describe('capture', () => {
     expect(outbox.get('p1', 'tmdb_789')?.time).toBe(150);
   });
 
-  it('keeps using existing hashMeta when current player data belongs to another hash', () => {
+  it('ignores a late update when current player data belongs to another title', () => {
     capture.start();
     host.emitPlayer('start', firstPlay);
     host.Lampa.Player.play({
@@ -305,13 +305,9 @@ describe('capture', () => {
     });
     host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
 
-    const record = outbox.get('p1', 'tmdb_123');
-    expect(record).not.toBeNull();
-    expect(record?.title).toBe('BB');
-    expect(record?.time).toBe(100);
-    expect(record?.hash).toBe('h1');
+    expect(outbox.get('p1', 'tmdb_123')).toBeNull();
     expect(outbox.get('p1', 'tmdb_456')).toBeNull();
-    expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_123' }]);
+    expect(queued).toEqual([]);
   });
 
   it('captures metadata from the Player.listener ready event', () => {
@@ -410,6 +406,27 @@ describe('capture', () => {
     host.emitPlayer('destroy');
 
     expect(destroyed).toBe(1);
+  });
+
+  it('does not capture a late update from a stopped session without a deletion marker', () => {
+    capture.start();
+    host.emitPlayer('start', firstPlay);
+    host.emitPlayer('destroy');
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000 });
+    expect(outbox.entries()).toEqual([]);
+  });
+
+  it('does not lose a deletion when persisting a replacement fails', () => {
+    capture.start();
+    deletions.add('p1', 'tmdb_123', space);
+    host.emitPlayer('start', firstPlay);
+    const set = store.set.bind(store);
+    vi.spyOn(store, 'set').mockImplementation((key, value) => {
+      if (key === KEYS.OUTBOX) throw new Error('quota');
+      set(key, value);
+    });
+    expect(() => host.emitTimelineUpdate('h1', { time: 100, duration: 1000 })).not.toThrow();
+    expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
   });
 
   it('subscribes only once when start is called twice', () => {

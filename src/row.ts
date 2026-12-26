@@ -9,9 +9,16 @@ export function rowTitle(): string {
 export interface RowDeps {
   getRecords: () => MirrorRecord[];
   getProfileId?: () => string;
+  getSpace?: () => string;
   getShowRow: () => boolean;
   onLaunch: (record: MirrorRecord) => void;
   onSelectError?: (msg: string) => void;
+}
+
+export interface RowCardAction {
+  key: string;
+  profileId: string;
+  space: string;
 }
 
 interface MainContext {
@@ -35,6 +42,9 @@ export class ContinueRow {
   private currentLine: LineLike | null = null;
   private currentItems = '';
   private currentKeys: string[] = [];
+  private cards: Array<{ data: unknown; action: RowCardAction }> = [];
+  private currentContext = '';
+  private mount = 0;
   private comp: any = null;
   private deferred = false;
   private forceRefresh = false;
@@ -62,14 +72,17 @@ export class ContinueRow {
     }
     this.clearRetry();
     const comp = context.comp;
+    const profileId = this.deps.getProfileId ? this.deps.getProfileId() : '';
+    const space = this.deps.getSpace ? this.deps.getSpace() : '';
+    const contextKey = JSON.stringify([space, profileId]);
     const itemsKey = JSON.stringify(items);
     const mounted = this.currentLine && comp === this.comp && comp.items.indexOf(this.currentLine) !== -1
       && context.render.find('.' + this.markerClass).length > 0;
-    if (mounted && this.currentItems === itemsKey) {
+    const forceRebuild = !!force || this.forceRefresh || contextKey !== this.currentContext;
+    if (mounted && !forceRebuild && this.currentItems === itemsKey) {
       this.deferred = false;
       return;
     }
-    const forceRebuild = !!force || this.forceRefresh;
     const itemKeys = items.map(item => String(item.key));
     const wasFocused = !!mounted && comp.items[comp.active] === this.currentLine;
     const lostKey = this.currentKeys.some(key => itemKeys.indexOf(key) === -1);
@@ -81,14 +94,17 @@ export class ContinueRow {
 
     this.detach();
 
-    const profileId = this.deps.getProfileId ? this.deps.getProfileId() : '';
+    const generation = ++this.mount;
+    const cards = items.map(record => {
+      const data = toCardData(record);
+      data.lwsyncProfileId = profileId;
+      data.lwsyncSpace = space;
+      data.lwsyncMount = generation;
+      return { data, action: { key: record.key, profileId, space } };
+    });
     const line = new Lampa.InteractionLine({
       title: rowTitle(),
-      results: items.map((record) => {
-        const data = toCardData(record);
-        data.lwsyncProfileId = profileId;
-        return data;
-      }),
+      results: cards.map(card => card.data),
       noimage: true,
       more: false,
     }, {
@@ -121,6 +137,8 @@ export class ContinueRow {
     this.comp = comp;
     this.currentLine = line;
     this.currentItems = itemsKey;
+    this.currentContext = contextKey;
+    this.cards = cards;
     this.currentKeys = itemKeys;
     this.deferred = false;
     try {
@@ -134,6 +152,23 @@ export class ContinueRow {
 
   forceUpdate(): void {
     this.refresh(true);
+  }
+
+  actionFor(card: unknown): RowCardAction | null {
+    const mounted = this.mainContext();
+    if (!mounted || !this.currentLine || mounted.comp !== this.comp
+      || this.comp.items.indexOf(this.currentLine) === -1) return null;
+    const owned = this.cards.filter(item => item.data === card)[0];
+    if (!owned || !this.deps.getShowRow()) return null;
+    const action = owned.action;
+    if (this.deps.getProfileId && action.profileId !== this.deps.getProfileId()) return null;
+    if (this.deps.getSpace && action.space !== this.deps.getSpace()) return null;
+    const data = card as Record<string, unknown>;
+    const own = Object.prototype.hasOwnProperty;
+    if (!own.call(data, 'lwsyncProfileId') || data.lwsyncProfileId !== action.profileId
+      || !own.call(data, 'lwsyncSpace') || data.lwsyncSpace !== action.space
+      || !own.call(data, 'lwsyncMount') || data.lwsyncMount !== this.mount) return null;
+    return action;
   }
 
   remove(): void {
@@ -163,6 +198,8 @@ export class ContinueRow {
     const comp = this.comp;
     this.currentLine = null;
     this.currentItems = '';
+    this.currentContext = '';
+    this.cards = [];
     this.currentKeys = [];
     this.comp = null;
     this.deferred = false;
@@ -207,6 +244,7 @@ export class ContinueRow {
     const row = this;
 
     line.onSelect = function (target: any, cardData: any) {
+      if (line !== row.currentLine) return;
       row.select(target, cardData);
     };
 

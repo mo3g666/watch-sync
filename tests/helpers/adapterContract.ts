@@ -26,7 +26,7 @@ export function runAdapterContract(label: string, makeAdapter: () => StorageAdap
       expect(state.profiles.find(x => x.id === p.id)?.name).toBe('Основной');
       expect(state.defaultProfileId).toBe(p.id);
 
-      const other = { ...p, id: 'other', name: 'Второй' };
+      const other = { ...p, id: 'otherprofile001', name: 'Второй' };
       await call<void>(cb => a.putProfile(other, cb));
       await call<void>(cb => a.setDefault(other.id, cb));
       await call<void>(cb => a.putProfile({ ...p, name: 'Новое' }, cb));

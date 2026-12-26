@@ -151,10 +151,11 @@ The project uses TypeScript, esbuild, Vitest and Lampa’s global `$`; jQuery is
 
 ## Limitations
 
-- No history import or migration between backends. The local mirror and outbox are tied to profile identifiers, not the database URL — do not point the same device at another database.
+- The local mirror, selected profile, snapshots and queues are isolated by backend, URL and key. Returning to the same connection reopens its local data; changing the key even on the same host selects a different space. The local fingerprint is not credential protection. There is no import from another space: on upgrade, old unscoped mirrors/drafts and the interim deletion queue are not replayed. Saved cloud history is downloaded again; unsent changes from the old format must be repeated if needed.
 - HTTPS only. Data is not encrypted by the plugin on the server; HTTPS protects it in transit.
 - One shared key grants full access to all profiles’ data, including deletion. The key is stored in `Lampa.Storage`; Firebase sends it in the URL, PocketBase in the `X-Sync-Key` header.
 - While Watch Sync is enabled and configured, CUB bookmarks, timecodes, achievements and watch history are not synced to the CUB account; the built-in `continue_watch` row is hidden only on the home screen (category screens keep it). If another device uploads progress that was recorded before the deletion, the title can reappear.
+- Reconciliation uses the latest history window, not a server deletion feed. Conversely, an older deletion delivered by an offline device may remove a newer watch on another device. A timed-out mutation is not confirmed or ordered by the client: the local retry delay only reduces the chance of overlap. Firebase retention cleanup requires an ETag and skips the record if it is unavailable; PocketBase rechecks the row under the local mutation slot but cannot make the final check and DELETE atomic across devices without server support.
 
 ---
 

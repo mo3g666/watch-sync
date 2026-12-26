@@ -78,6 +78,16 @@ export interface KeyValueStore {
   remove(key: string): void;
 }
 
+export interface CleanupCandidate {
+  profileId: string;
+  key: string;
+  updatedAt: number;
+  orphan: boolean;
+}
+
+export type CleanupGate = (candidate: CleanupCandidate,
+  run: (stillSafe: () => boolean, done: Callback<void>) => void, done: Callback<void>) => void;
+
 export interface StorageAdapter {
   readonly initialProfileId: string;
   getState(cb: Callback<BackendState>): void;
@@ -87,6 +97,6 @@ export interface StorageAdapter {
   listHistory(profileId: string, limit: number, cb: Callback<RecordData[]>): void;
   putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>): void;
   deleteRecord(profileId: string, key: string, cb: Callback<void>): void;
-  cleanup(validProfileIds: string[], cb: Callback<void>): void;
+  cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void;
   ping(cb: Callback<void>): void;
 }

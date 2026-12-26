@@ -16,12 +16,11 @@ import { PlayerController } from './player';
 import { ProfileManager } from './profiles';
 import { ContinueRow } from './row';
 import { registerSettings } from './settings';
-import { switchTimelineProfile } from './snapshots';
-import { connectionFingerprint } from './space';
-import { lampaStore } from './storage';
+import { connectionFingerprint, connectionStorageKey } from './space';
+import { lampaStore, readMap } from './storage';
 import { SyncEngine } from './sync';
 import type { ProfileActions } from './sync';
-import type { Callback, PluginConfig, StorageAdapter } from './types';
+import type { Callback, KeyValueStore, PluginConfig, Profile, StorageAdapter } from './types';
 
 const win: { appready?: boolean; lwsync_ready?: boolean } = typeof window !== 'undefined'
   ? window as Window & { appready?: boolean; lwsync_ready?: boolean }
@@ -65,10 +64,22 @@ function boot(): void {
   if (win.lwsync_ready) return;
   win.lwsync_ready = true;
 
-  const store = lampaStore();
+  const nativeStore = lampaStore();
   const environment = new Environment();
   let currentCfg = getConfig();
+  let space = connectionFingerprint(currentCfg);
   let connectionEpoch = 0;
+  const profileIndex = 'lws_profile_incarnations';
+  function localKey(key: string): string {
+    return key === KEYS.ACTIVE_PROFILE || key === KEYS.OUTBOX || key === profileIndex
+      || key.indexOf(KEYS.MIRROR_PREFIX) === 0 || key.indexOf(KEYS.SNAPSHOT_PREFIX) === 0
+      ? connectionStorageKey(space, key) : key;
+  }
+  const store: KeyValueStore = {
+    get: (key, def) => nativeStore.get(localKey(key), def),
+    set: (key, value) => nativeStore.set(localKey(key), value),
+    remove: key => nativeStore.remove(localKey(key)),
+  };
   // Check each response before the adapter can continue a multi-request operation.
   function connectionHttp<T>(opts: HttpRequestOptions, cb: Callback<T>): void {
     const epoch = connectionEpoch;
@@ -104,15 +115,30 @@ function boot(): void {
     listHistory(id, limit, cb) { withConnection(cb, (connection, done) => connection.listHistory(id, limit, done)); },
     putRecord(id, key, record, cb) { withConnection(cb, (connection, done) => connection.putRecord(id, key, record, done)); },
     deleteRecord(id, key, cb) { withConnection(cb, (connection, done) => connection.deleteRecord(id, key, done)); },
-    cleanup(ids, cb) { withConnection(cb, (connection, done) => connection.cleanup(ids, done)); },
+    cleanup(ids, cb, gate) { withConnection(cb, (connection, done) => connection.cleanup(ids, done, gate)); },
     ping(cb) { withConnection(cb, (connection, done) => connection.ping(done)); },
   };
 
   const outbox = new Outbox(store);
   const deletions = new Deletions(store);
-  const profiles = new ProfileManager(adapter, store);
+  const profiles = new ProfileManager(adapter, store, reconcileIncarnations);
   const mirrorFor = (id: string): MirrorStore => new MirrorStore(store, id);
   const isPlayerOpen = (): boolean => !!(Lampa.Player && typeof Lampa.Player.opened === 'function' && Lampa.Player.opened());
+
+  function reconcileIncarnations(loaded: Profile[]): void {
+    const previous = readMap<number>(store, profileIndex);
+    const next: Record<string, number> = Object.create(null);
+    loaded.forEach(profile => { next[profile.id] = profile.createdAt; });
+    Object.keys(previous).forEach(id => {
+      if (previous[id] === next[id]) return;
+      if (id === profiles.getActiveId()) {
+        capture.invalidate();
+        row.remove();
+      }
+      sync.cleanupLocalProfile(id);
+    });
+    store.set(profileIndex, next);
+  }
 
   function getDeviceId(): string {
     const saved = store.get<unknown>(KEYS.DEVICE, '');
@@ -123,19 +149,20 @@ function boot(): void {
   }
 
   const sync = new SyncEngine({
-    adapter, profiles, outbox, deletions, store, mirrorFor, getConfig, isPlayerOpen,
+    adapter, profiles, outbox, deletions, store, mirrorFor, getConfig: () => currentCfg, isPlayerOpen,
     notify: syncNotify,
     onProfileFallback: (deletedId, activeId) => {
       if (getConfig().debug) log(t('log.profileFallback'), deletedId, activeId);
     },
     onChange: () => { row.refresh(); panel.refresh(); },
-    onProfileSwitched: () => { row.forceUpdate(); panel.refresh(); },
+    onProfileSwitched: () => { capture.invalidate(); row.forceUpdate(); panel.refresh(); },
+    onRecordRemoved: key => capture.invalidateRecord(key),
     onPlayerDestroyedRefresh: () => sync.refresh(true),
   });
   const player = new PlayerController({ notify: userNotify, now: () => Date.now() });
   const capture = new Capture({
-    outbox, deletions, mirrorFor, getDeviceId, getConfig,
-    getActiveProfileId: () => profiles.getActiveId(),
+    outbox, deletions, mirrorFor, getDeviceId, getConfig: () => currentCfg,
+    getActiveProfileId: () => isEnabled(currentCfg) ? profiles.getActiveId() : '',
     onQueued: (profileId, key) => {
       if (currentAdapter && isEnabled(currentCfg)) sync.queueFlush(profileId, key);
     },
@@ -147,13 +174,13 @@ function boot(): void {
       const activeId = profiles.getActiveId();
       if (!activeId) return [];
       const records = mirrorFor(activeId).all();
-      const space = connectionFingerprint(getConfig());
       return Object.keys(records)
         .map(key => records[key])
         .filter(record => !deletions.has(activeId, record.key, space));
     },
     getProfileId: () => profiles.getActiveId(),
-    getShowRow: () => getConfig().showRow,
+    getSpace: () => space,
+    getShowRow: () => isEnabled(currentCfg) && currentCfg.showRow,
     onLaunch: record => player.launch(record),
     onSelectError: userNotify,
   });
@@ -177,7 +204,7 @@ function boot(): void {
     remove: (id, cb) => profiles.deleteProfile(id, (err, result) => {
       if (!err) {
         sync.cleanupLocalProfile(id);
-        if (result && result.activeSwitched) switchTimelineProfile(store, null, profiles.getActiveId());
+        if (result && result.activeSwitched) { capture.invalidate(); row.remove(); }
         sync.refresh(true);
         panel.refresh();
       }
@@ -190,15 +217,20 @@ function boot(): void {
     const next = getConfig();
     const changed = next.backend !== currentCfg.backend || next.url !== currentCfg.url || next.key !== currentCfg.key;
     const enabledChanged = next.enabled !== currentCfg.enabled;
+    const reconnect = changed || (hasConnectionSettings(next) && !currentAdapter);
+    if (reconnect || enabledChanged) {
+      connectionEpoch += 1;
+      sync.stop();
+      capture.invalidate();
+      row.remove();
+    }
     currentCfg = next;
     environment.setActive(isEnabled(next));
-    const reconnect = changed || (hasConnectionSettings(next) && !currentAdapter);
-    if (reconnect || enabledChanged) connectionEpoch += 1;
     if (reconnect) {
+      space = connectionFingerprint(next);
       profiles.resetProfileCache();
       currentAdapter = connect(next, connectionHttp);
     }
-    if (reconnect || !isEnabled(next)) sync.stop();
     if (next.enabled && !isEnabled(next) && (changed || enabledChanged)) {
       userNotify(t('sync.configurePrompt'));
     }
@@ -212,7 +244,12 @@ function boot(): void {
   sync.start();
   capture.start();
   player.hookPlayer();
-  hookFavoriteRemove((record, profileId) => sync.removeActiveRecord(record.key, profileId));
+  hookFavoriteRemove((record, profileId, card) => {
+    const action = row.actionFor(card);
+    if (action && action.key === record.key && action.profileId === profileId) {
+      sync.removeActiveRecord(action.key, action.profileId, action.space);
+    }
+  });
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
     Lampa.Listener.follow('activity', (event: { type?: string; component?: string } | null) => {

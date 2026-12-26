@@ -144,7 +144,9 @@ describe('detectEpisode', () => {
     expect(detectEpisode({ season: 2, title: 'Show S02E07' }, {}, {}))
       .toEqual({ season: 2, episode: 7 });
     expect(detectEpisode({ season: 2, title: 'Show S09E07' }, {}, {}))
-      .toEqual({ season: 9, episode: 7 });
+      .toEqual({ season: 2, episode: 0 });
+    expect(detectEpisode({ season: 2 }, {}, { title: 'Other show S02E07' }))
+      .toEqual({ season: 2, episode: 0 });
   });
 
   it('parses season and episode from titles in several formats', () => {
