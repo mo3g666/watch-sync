@@ -54,6 +54,8 @@ export function buildFavoriteState(oldFavorite: Record<string, any>, records: Fa
 }
 
 export function applyProfileFavorites(store: KeyValueStore, records: FavoriteMirrorRecord[]): void {
+  try { store.get<unknown>('favorite', null); }
+  catch { return; }
   const oldFavorite = readFavorite(store);
   const favorite = buildFavoriteState(oldFavorite || {}, records);
   applying = true;

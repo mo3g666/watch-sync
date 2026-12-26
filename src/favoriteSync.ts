@@ -109,6 +109,7 @@ export class FavoritesSync {
   refresh(force?: boolean): void {
     const deps = this.deps;
     if (!this.running || !isEnabled(deps.getConfig()) || this.pulling) return;
+    if (deps.profiles.getProfiles().length === 0) return;
     const now = this.now();
     if (!force && this.lastPullAt !== null && now - this.lastPullAt < LIMITS.THROTTLE_MS) return;
     this.lastPullAt = now;
@@ -118,24 +119,11 @@ export class FavoritesSync {
       if (version === this.stopVersion) this.pulling = false;
     };
     try {
-      deps.profiles.load((err, result) => {
+      const activeId = deps.profiles.getActiveId();
+      this.flushDeletions(() => this.flushOutbox(() => {
         if (version !== this.stopVersion) return;
-        if (err || !result) {
-          finish();
-          return;
-        }
-        if (!isEnabled(deps.getConfig())) { finish(); return; }
-        const activeId = deps.profiles.getActiveId();
-        const profileIds = deps.profiles.getProfiles().map(profile => profile.id);
-        result.removedIds.forEach(id => this.cleanupLocalProfile(id));
-        if (result.deletedActiveId !== null && profileIds.indexOf(result.deletedActiveId) === -1) {
-          this.cleanupLocalProfile(result.deletedActiveId);
-        }
-        this.flushDeletions(() => this.flushOutbox(() => {
-          if (version !== this.stopVersion) return;
-          this.pullFavorites(activeId, version, finish);
-        }));
-      });
+        this.pullFavorites(activeId, version, finish);
+      }));
     } catch (error) {
       log('Warning: favorites refresh failed', error);
       finish();

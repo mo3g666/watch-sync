@@ -33,7 +33,9 @@ function setup(appReady: boolean, configured = true) {
       if (path === 'history.json' || path === 'history/main.json') return opts.success({});
       if (path === 'profiles/main.json') return opts.success(main);
       if (path === 'history/main/tmdb_123.json') return opts.success(null);
+      if (path === 'favorites.json' || path === 'favorites/main.json') return opts.success(null);
     }
+    if (path.indexOf('favorites/') === 0 && (opts.type === 'DELETE' || opts.type === 'PUT')) return opts.success(null);
     if (opts.type === 'PUT' && path === 'history/main/tmdb_123.json') {
       return opts.success({ ...JSON.parse(opts.data!), updatedAt: 2 });
     }
@@ -186,6 +188,46 @@ function restart(old: ReturnType<typeof setup>): ReturnType<typeof setup> {
   const host = setup(false);
   vm.runInNewContext('(' + JSON.stringify(Array.from(old.storage.entries())) + ').forEach(function (pair) { Lampa.Storage.set(pair[0], pair[1]); });', host.sandboxGlobals);
   return host;
+}
+
+function favoriteDatabase(favorites: Record<string, any>) {
+  return (opts: Parameters<ReturnType<typeof setup>['onAjax']>[0]): void => {
+    const url = new URL(opts.url);
+    const path = url.pathname.substring('/lampa_sync/secret/'.length);
+    if (path === 'profiles.json') return opts.success({ main });
+    if (path === 'profiles/main.json') return opts.success(main);
+    if (path === 'meta/default.json') return opts.success('main');
+    if (path === 'history.json' || path === 'history/main.json') return opts.success(null);
+    const list = /^favorites\/([^/]+)\.json$/.exec(path);
+    if (list) return opts.success(favorites[list[1]] || null);
+    const one = /^favorites\/([^/]+)\/(book|like|wath)\/([^/]+)\.json$/.exec(path);
+    if (!one) throw new Error('Unexpected favorites route: ' + opts.type + ' ' + path);
+    const [, profileId, category, key] = one;
+    if (!favorites[profileId]) favorites[profileId] = {};
+    const branch = favorites[profileId];
+    if (!branch[category]) branch[category] = {};
+    const current = branch[category][key] || null;
+    if (opts.type === 'GET') return opts.success(current);
+    if (opts.type === 'PUT') {
+      const match = opts.headers?.['If-Match'];
+      if (match === 'null_etag' && current) return opts.error({ status: 412 });
+      if (match && match !== 'null_etag' && match !== JSON.stringify(current)) return opts.error({ status: 412 });
+      const saved = { ...JSON.parse(opts.data!), updatedAt: Date.now() };
+      branch[category][key] = saved;
+      return opts.success(saved);
+    }
+    if (opts.type === 'DELETE') {
+      const match = opts.headers?.['If-Match'];
+      if (match && match !== JSON.stringify(current)) return opts.error({ status: 412 });
+      delete branch[category][key];
+      return opts.success(null);
+    }
+    throw new Error('Unexpected favorites method');
+  };
+}
+
+function favoriteCloud(id: number, category = 'book', updatedAt = 100): any {
+  return { key: String(id), category, card: { id, source: 'tmdb', title: 'Film ' + id }, updatedAt, device: 'd1' };
 }
 
 describe('plugin bundle integration', () => {
@@ -435,8 +477,9 @@ describe('plugin bundle integration', () => {
     choose(host, 'Удалить навсегда');
 
     expect(remote.p2).toBeUndefined();
-    expect(host.ajaxCalls.slice(marker, marker + 3).map(call => [call.type, call.url])).toEqual([
+    expect(host.ajaxCalls.slice(marker, marker + 4).map(call => [call.type, call.url])).toEqual([
       ['DELETE', base + '/history/p2.json'],
+      ['DELETE', base + '/favorites/p2.json'],
       ['DELETE', base + '/profiles/p2.json'],
       ['GET', base + '/profiles.json'],
     ]);
@@ -1314,5 +1357,88 @@ describe('plugin bundle integration', () => {
     next.emitPlayer('destroy');
     expect(db.p2).toEqual(film);
     expect(next.ajaxCalls.some(call => call.type === 'DELETE')).toBe(false);
+  });
+
+  it('syncs checked favorite categories to the cloud and projects them on another device', () => {
+    const favorites: Record<string, any> = {};
+    const host = setup(false);
+    host.onAjax = favoriteDatabase(favorites);
+    host.emitApp({ type: 'ready' });
+    host.Lampa.Favorite.listener.send('add', {
+      where: 'book', card: { id: 42, source: 'tmdb', title: 'Film 42' },
+    });
+    expect(favorites.main.book['42']).toMatchObject({ key: '42', category: 'book' });
+    expect(host.storageGet<any>('favorite').book).toEqual([42]);
+
+    const second = setup(false);
+    second.onAjax = favoriteDatabase(favorites);
+    second.emitApp({ type: 'ready' });
+    expect(second.storageGet<any>('favorite').book).toEqual([42]);
+    expect(second.storageGet<any>('favorite').card.map((card: any) => card.id)).toContain(42);
+  });
+
+  it('applies menu category changes only after close by the final checked state', () => {
+    const favorites: Record<string, any> = { main: { book: { '42': favoriteCloud(42) } } };
+    const host = setup(false);
+    host.onAjax = favoriteDatabase(favorites);
+    let open = false;
+    host.Lampa.Select.opened = () => open;
+    host.emitApp({ type: 'ready' });
+    expect(host.storageGet<any>('favorite').book).toEqual([42]);
+
+    open = true;
+    host.Lampa.Favorite.listener.send('remove', { where: 'book', method: 'id', card: { id: 42 } });
+    host.Lampa.Favorite.listener.send('add', { where: 'book', card: { id: 42 } });
+    const before = host.ajaxCalls.filter(call => call.url.includes('/favorites/main/book/42.json')).length;
+    open = false;
+    host.selectListener.send('close', { active: { items: [{ where: 'book', checked: true }] } });
+    expect(host.ajaxCalls.filter(call => call.url.includes('/favorites/main/book/42.json')).length).toBe(before);
+    expect(favorites.main.book['42']).toBeTruthy();
+    expect(host.storageGet<any>('favorite').book).toEqual([42]);
+
+    open = true;
+    host.Lampa.Favorite.listener.send('remove', { where: 'book', method: 'id', card: { id: 42 } });
+    open = false;
+    host.selectListener.send('close', { active: { items: [{ where: 'book', checked: false }] } });
+    expect(favorites.main.book['42']).toBeUndefined();
+    expect(host.storageGet<any>('favorite').book).toEqual([]);
+  });
+
+  it('bootstraps local favorites on the first pull and preserves history and CUB marks', () => {
+    const favorites: Record<string, any> = { main: { book: { '42': favoriteCloud(42, 'book', 900) } } };
+    const host = setup(false);
+    host.onAjax = favoriteDatabase(favorites);
+    vm.runInNewContext('Lampa.Storage.set("favorite", ' + JSON.stringify({
+      history: [], look: [7], viewed: [42], book: [55], like: [], wath: [],
+      card: [{ id: 42, source: 'tmdb', title: 'Film 42' }, { id: 55, source: 'tmdb', title: 'Local 55' }, { id: 7, source: 'tmdb', title: 'Cub 7' }],
+    }) + ')', host.sandboxGlobals);
+    host.emitApp({ type: 'ready' });
+    expect(favorites.main.book['55']).toMatchObject({ key: '55', category: 'book', device: expect.any(String) });
+    expect(favorites.main.book['42']).toBeTruthy();
+    expect(Object.keys(favorites.main.book)).toHaveLength(2);
+    const stored = host.storageGet<any>('favorite');
+    expect(stored.look).toEqual([7]);
+    expect(stored.viewed).toEqual([42]);
+    expect(stored.card.map((card: any) => card.id)).toEqual(expect.arrayContaining([42, 55, 7]));
+    expect(host.storageGet<any>(scoped('lws_fav_initialized_' + connectionFingerprint({ backend: 'firebase', url: 'https://fb.test', key: 'secret' }) + '_main'))).toBe(true);
+  });
+
+  it('defers cloud favorite projection while the action menu is open and stops syncing when disabled', () => {
+    const favorites: Record<string, any> = { main: { like: { '42': favoriteCloud(42, 'like') } } };
+    const host = setup(false);
+    host.onAjax = favoriteDatabase(favorites);
+    let open = true;
+    host.Lampa.Select.opened = () => open;
+    host.emitApp({ type: 'ready' });
+    expect(host.storageGet<any>('favorite')?.like || []).toEqual([]);
+    open = false;
+    host.selectListener.send('close', { active: { items: [] } });
+    expect(host.storageGet<any>('favorite').like).toEqual([42]);
+
+    change(host, 'lws_enabled', false);
+    const puts = host.ajaxCalls.filter(call => call.type === 'PUT' && call.url.includes('/favorites/')).length;
+    host.Lampa.Favorite.listener.send('add', { where: 'wath', card: { id: 900, source: 'tmdb', title: 'Nope' } });
+    expect(host.ajaxCalls.filter(call => call.type === 'PUT' && call.url.includes('/favorites/')).length).toBe(puts);
+    expect(host.storageGet<any>('favorite').like).toEqual([42]);
   });
 });
