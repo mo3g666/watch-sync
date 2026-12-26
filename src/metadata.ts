@@ -301,3 +301,24 @@ export function isValidRecord(r: unknown): r is RecordData {
   if (typeof rec.updatedAt !== 'number' || !isFinite(rec.updatedAt) || rec.updatedAt <= 0) return false;
   return true;
 }
+
+/** Local mirror flags and arbitrary server/card fields never cross this boundary. */
+export function normalizeCloudRecord(raw: unknown): RecordData | null {
+  if (!isValidRecord(raw)) return null;
+  const { key, id, title, time, duration, percent, completed, updatedAt } = raw;
+  const img = raw.img ?? '', source = raw.source ?? 'tmdb', season = raw.season ?? 0, episode = raw.episode ?? 0;
+  const hash = raw.hash ?? '', component = raw.component ?? '', device = raw.device ?? '';
+  if ([img, source, hash, component, device].some(value => typeof value !== 'string')
+    || !source.trim() || [season, episode].some(value => typeof value !== 'number' || value < 0 || value % 1 !== 0)) return null;
+  const input = asRecord(raw.card);
+  let card: CompactCard | null = null;
+  if (pickId([input.id]) === String(id) && input.source === source && validTitle(input.title)) {
+    const clean: CompactCard = { id: input.id, source, title: input.title };
+    const text = ['name', 'original_title', 'original_name', 'poster_path', 'backdrop_path', 'release_date', 'first_air_date'] as const;
+    text.forEach(field => { if (typeof input[field] === 'string') clean[field] = input[field]; });
+    const numeric = ['number_of_seasons', 'vote_average'] as const;
+    numeric.forEach(field => { if (typeof input[field] === 'number' && isFinite(input[field])) clean[field] = input[field]; });
+    card = clean;
+  }
+  return { key, id, title, img, source, season, episode, time, duration, percent, completed, hash, component, card, updatedAt, device };
+}

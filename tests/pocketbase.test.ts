@@ -266,6 +266,44 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
 runAdapterContract('pocketbase', () => makeFake().adapter);
 
 describe('PocketBase REST adapter', () => {
+  it('rejects a truncated profile page even when every returned row is valid', async () => {
+    const fake = makeFake();
+    fake.seed('sync_profiles', { name: 'Main', avatar: 'a1' });
+    const adapter = new PocketBaseAdapter(config, (opts, cb) => fake.http(opts, (err, result: any) => {
+      cb(err, result?.items ? { ...result, totalItems: 2 } : result);
+    }));
+    await expect(call<BackendState>(cb => adapter.getState(cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it('does not acknowledge DELETE for an empty lookup claiming one result', async () => {
+    const adapter = new PocketBaseAdapter(config, (_opts, cb) => cb(null, {
+      page: 1, perPage: 1, totalItems: 1, totalPages: 1, items: [],
+    } as never));
+    await expect(call<void>(cb => adapter.deleteRecord('lwsdefault00001', draft.key, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it.each(['id', 'content_key'])('rejects duplicate history %s', async field => {
+    const fake = makeFake();
+    const profile = 'lwsdefault00001';
+    const first = fake.seed('sync_history', historyRow(profile, draft.key));
+    fake.seed('sync_history', historyRow(profile, 'tmdb_2', { [field]: first[field] }));
+    await expect(call<RecordData[]>(cb => fake.adapter.listHistory(profile, 50, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it('reads PocketBase UTC dates with a space without using the host Date.parse', async () => {
+    const fake = makeFake();
+    const profile = 'lwsdefault00001';
+    fake.seed('sync_profiles', { id: profile, name: 'Main', avatar: 'a1', created: '2026-01-02 03:04:05.678Z' });
+    fake.seed('sync_history', historyRow(profile, draft.key, { updated: '2026-01-02 03:04:05.678Z' }));
+    const parse = vi.spyOn(Date, 'parse').mockReturnValue(NaN);
+    try {
+      const state = await call<BackendState>(cb => fake.adapter.getState(cb));
+      const rows = await call<RecordData[]>(cb => fake.adapter.listHistory(profile, 50, cb));
+      const time = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+      expect(state.profiles[0].createdAt).toBe(time);
+      expect(rows[0].updatedAt).toBe(time);
+    } finally { parse.mockRestore(); }
+  });
   it('creates a PocketBase adapter with the main initial profile', () => {
     const adapter = createAdapter('pocketbase', config);
     expect(adapter).toBeInstanceOf(PocketBaseAdapter);
@@ -763,9 +801,9 @@ describe('PocketBase REST adapter', () => {
     const calls: string[] = [];
     const http: typeof httpJson = (opts, cb) => {
       calls.push(opts.method);
-      if (calls.length === 1) return cb(null, { items: [] } as any);
+      if (calls.length === 1) return cb(null, { items: [], page: 1, perPage: 1, totalItems: 0, totalPages: 0 } as any);
       if (calls.length === 2) return cb({ status: 400, message: 'Conflict' });
-      return cb(null, { items: [null] } as any);
+      return cb(null, { items: [null], page: 1, perPage: 1, totalItems: 1, totalPages: 1 } as any);
     };
     const adapter = new PocketBaseAdapter(config, http);
     await expect(call<RecordData>(cb => adapter.putRecord(adapter.initialProfileId, draft.key, draft, cb))).rejects.toMatchObject({ status: 0 });

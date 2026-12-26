@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createHost } from './helpers/host';
 import { lampaStore, readMap } from '../src/storage';
 import { Deletions } from '../src/deletions';
@@ -20,6 +20,29 @@ describe('connectionFingerprint', () => {
 });
 
 describe('Deletions', () => {
+  it('does not confirm a new deletion with an orphaned ack after a clock rollback', () => {
+    const host = createHost();
+    const store = lampaStore();
+    const entry = { profileId: 'p1', key: 'film', space: 'space-a' };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(2000);
+    try {
+      const before = new Deletions(store);
+      before.add(entry.profileId, entry.key, entry.space);
+      const old = before.get(entry.profileId, entry.key, entry.space)!;
+      before.acknowledge(entry, old);
+      const remove = vi.spyOn(store, 'remove').mockImplementation(() => { throw Error('quota'); });
+      before.removeProfile(entry.profileId, entry.space);
+      clock.mockReturnValue(1000);
+      const after = new Deletions(store);
+      after.add(entry.profileId, entry.key, entry.space);
+      const fresh = after.get(entry.profileId, entry.key, entry.space)!;
+      expect(fresh.id).not.toBe(old.id);
+      expect(after.isAcknowledged(entry, fresh)).toBe(false);
+      remove.mockRestore();
+      after.removeProfile(entry.profileId, entry.space);
+      expect(Array.from(host.storage.keys()).filter(key => key.startsWith('lws_ack_'))).toEqual([]);
+    } finally { clock.mockRestore(); }
+  });
   it('adds, checks and removes space-scoped pending deletions persisted in lws_deletes', () => {
     createHost();
     const store = lampaStore();
@@ -40,14 +63,14 @@ describe('Deletions', () => {
       { profileId: 'p2', key: 'tmdb_3', space },
     ]);
     expect(deletions.entries('space-b')).toEqual([]);
-    const raw = readMap<Record<string, Record<string, number>>>(store, 'lws_deletes');
-    expect(typeof raw[space].p1.tmdb_1).toBe('number');
-    expect(raw[space].p1.tmdb_1).toBeGreaterThan(0);
+    const raw = readMap<Record<string, Record<string, { id: string; stamp: number }>>>(store, 'lws_deletes');
+    expect(raw[space].p1.tmdb_1.id).toEqual(expect.any(String));
+    expect(raw[space].p1.tmdb_1.stamp).toBeGreaterThan(0);
 
     deletions.remove('p1', 'tmdb_1', space);
     expect(deletions.has('p1', 'tmdb_1', space)).toBe(false);
     deletions.remove('p1', 'tmdb_2', space);
-    expect(readMap(store, 'lws_deletes')).toEqual({ [space]: { p2: { tmdb_3: expect.any(Number) } } });
+    expect(readMap(store, 'lws_deletes')).toMatchObject({ [space]: { p2: { tmdb_3: { id: expect.any(String) } } } });
 
     deletions.removeProfile('p2', space);
     expect(deletions.entries()).toEqual([]);

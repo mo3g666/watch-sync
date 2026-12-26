@@ -1,5 +1,5 @@
 import { KEYS, LIMITS } from './config';
-import { readMap } from './storage';
+import { newIntentId, readMap } from './storage';
 import type { MirrorStore } from './mirror';
 import type { Outbox } from './outbox';
 import type { KeyValueStore, MirrorRecord } from './types';
@@ -12,6 +12,7 @@ export interface DeletionEntry {
 
 export interface DeletionIntent {
   stamp: number;
+  id?: string;
   acknowledged?: boolean;
   cleared?: boolean;
   previous?: MirrorRecord;
@@ -47,6 +48,7 @@ function isValidText(value: unknown): value is string {
 export class Deletions {
   private store: KeyValueStore;
   private lastStamp = 0;
+  private readonly acks: Record<string, string | number | undefined> = Object.create(null);
 
   constructor(store: KeyValueStore) {
     this.store = store;
@@ -76,23 +78,72 @@ export class Deletions {
 
   get(profileId: string, key: string, space: string): DeletionIntent | null {
     if (!isValidText(profileId) || !isValidText(key) || !isValidText(space)) return null;
-    const tree = this.read();
+    const tree = readMap<unknown>(this.store, KEYS.DELETES);
     if (!hasOwn(tree, space)) return null;
     const profiles = tree[space];
-    if (!hasOwn(profiles, profileId) || !hasOwn(profiles[profileId], key)) return null;
-    const entry = profiles[profileId][key];
-    return typeof entry === 'number' ? { stamp: entry } : entry;
+    if (!isPlainObject(profiles) || !hasOwn(profiles, profileId)) return null;
+    const branch = profiles[profileId];
+    if (!isPlainObject(branch) || !hasOwn(branch, key)) return null;
+    const entry = branch[key];
+    if (typeof entry === 'number' && isFinite(entry)) return { stamp: entry };
+    if (!isPlainObject(entry) || typeof entry.stamp !== 'number' || !isFinite(entry.stamp)
+      || (entry.cleared === true && Date.now() - entry.stamp > LIMITS.COMPLETED_RETENTION_MS)) return null;
+    return entry as unknown as DeletionIntent;
   }
 
   add(profileId: string, key: string, space: string, previous?: MirrorRecord): void {
     this.lastStamp = Math.max(Date.now(), this.lastStamp + 1);
     // Keep only episode metadata useful for a subsequent start, never in the live mirror.
     const episode = previous && previous.season > 0 && previous.episode > 0 ? previous : undefined;
-    this.put(profileId, key, space, episode ? { stamp: this.lastStamp, previous: episode } : this.lastStamp);
+    this.put(profileId, key, space, { stamp: this.lastStamp, id: newIntentId(), previous: episode });
+    this.clearProof({ profileId, key, space });
   }
 
   update(profileId: string, key: string, space: string, intent: DeletionIntent): void {
     this.put(profileId, key, space, intent);
+    if (intent.replacement || intent.cleared) this.clearProof({ profileId, key, space });
+  }
+
+  private proofKey(entry: DeletionEntry): string {
+    return entry.space + JSON.stringify([entry.profileId, entry.key]);
+  }
+
+  private clearProof(entry: DeletionEntry): void {
+    const token = this.proofKey(entry);
+    delete this.acks[token];
+    try { this.store.remove('lws_ack_' + token); } catch { /* Identity prevents a stale match. */ }
+    try { this.store.remove('lws_attempt_' + token); } catch { /* Identity prevents a stale match. */ }
+  }
+
+  acknowledge(entry: DeletionEntry, intent: DeletionIntent): void {
+    const token = this.proofKey(entry);
+    const id = intent.id ?? intent.stamp;
+    let current: DeletionIntent | null;
+    try { current = this.get(entry.profileId, entry.key, entry.space); }
+    catch {
+      // Remember the result for this process only; a read fault means we
+      // cannot tell whether there is still a live intent to persist it for.
+      this.acks[token] = id;
+      return;
+    }
+    if (!current || (current.id ?? current.stamp) !== id || current.replacement || current.cleared) return;
+    this.acks[token] = id;
+    this.store.set('lws_ack_' + token, id);
+  }
+
+  isAcknowledged(entry: DeletionEntry, intent: DeletionIntent): boolean {
+    const token = this.proofKey(entry);
+    const id = intent.id ?? intent.stamp;
+    return !!intent.acknowledged || this.acks[token] === id || this.store.get('lws_ack_' + token, null) === id;
+  }
+
+  prepareDelete(entry: DeletionEntry, intent: DeletionIntent, version: string): 'send' | 'superseded' | 'blocked' {
+    if (!intent.id) return 'blocked'; // A legacy intent may already have been sent without a recorded version.
+    const key = 'lws_attempt_' + this.proofKey(entry);
+    const previous = this.store.get<{ id: string; version: string } | null>(key, null);
+    if (previous?.id === intent.id) return previous.version === version ? 'send' : 'superseded';
+    this.store.set(key, { id: intent.id, version });
+    return 'send';
   }
 
   // The journal remains authoritative until both projections are durable. An
@@ -101,9 +152,9 @@ export class Deletions {
     const { profileId, key, space } = entry;
     if (intent.cleared) return;
     if (intent.replacement) {
-      const { updatedAt, pending, started, ...draft } = intent.replacement;
+      const { updatedAt, pending, started, replacedEpisode, ...draft } = intent.replacement;
       if (started) outbox.remove(profileId, key);
-      else outbox.put(profileId, key, draft);
+      else outbox.put(profileId, key, draft, intent.id);
       mirror.put(intent.replacement);
       this.remove(profileId, key, space);
       return;
@@ -111,7 +162,7 @@ export class Deletions {
     outbox.remove(profileId, key);
     mirror.remove(key);
     if (!intent.acknowledged) return;
-    if (intent.previous) this.update(profileId, key, space, { stamp: intent.stamp, previous: intent.previous, cleared: true });
+    if (intent.previous) this.update(profileId, key, space, { ...intent, cleared: true });
     else this.remove(profileId, key, space);
   }
 
@@ -138,6 +189,7 @@ export class Deletions {
     if (Object.keys(branch).length === 0) delete profiles[profileId];
     if (Object.keys(profiles).length === 0) delete tree[space];
     this.write(tree);
+    this.clearProof({ profileId, key, space });
   }
 
   removeProfile(profileId: string, space: string): void {
@@ -146,9 +198,11 @@ export class Deletions {
     if (!hasOwn(tree, space)) return;
     const profiles = tree[space];
     if (!hasOwn(profiles, profileId)) return;
+    const keys = Object.keys(profiles[profileId]);
     delete profiles[profileId];
     if (Object.keys(profiles).length === 0) delete tree[space];
     this.write(tree);
+    keys.forEach(key => this.clearProof({ profileId, key, space }));
   }
 
   private read(): DeletionTree {

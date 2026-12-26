@@ -254,12 +254,12 @@ describe('lampaHistory', () => {
     expect(host.favoriteReadCalls).toHaveLength(2);
   });
 
-  it('treats non-object favorite storage as empty and ignores storage write failures', () => {
+  it('leaves malformed favorite storage alone and ignores storage write failures', () => {
     const host = createHost();
     const store = lampaStore();
     host.storageSet('favorite', 'broken');
     expect(() => applyProfileHistory(store, [record('A', 100)])).not.toThrow();
-    expect(host.storageGet<any>('favorite')).toMatchObject({ history: ['A'] });
+    expect(host.storageGet('favorite')).toBe('broken');
 
     host.storageSet('favorite', {
       card: [{ id: 'like-1' }],
@@ -272,7 +272,7 @@ describe('lampaHistory', () => {
       set(key, value);
     });
     expect(() => applyProfileHistory(store, [record('B', 200)])).not.toThrow();
-    expect(host.favoriteReads).toHaveLength(1);
+    expect(host.favoriteReads).toHaveLength(0);
     expect(host.storageGet<any>('favorite')).toEqual({
       card: [{ id: 'like-1' }],
       history: ['keep'],

@@ -11,7 +11,7 @@ import type { Outbox } from './outbox';
 import type { ProfileManager } from './profiles';
 import { applyProfileTimeline, deleteTimelineSnapshot, switchTimelineProfile } from './snapshots';
 import { connectionFingerprint } from './space';
-import type { Callback, CleanupGate, HttpError, KeyValueStore, MirrorRecord, PluginConfig, Profile, RecordData, StorageAdapter } from './types';
+import type { Callback, CleanupGate, HistoryMutation, HttpError, KeyValueStore, MirrorRecord, PluginConfig, Profile, RecordData, StorageAdapter } from './types';
 
 export interface SyncDeps {
   adapter: StorageAdapter;
@@ -28,6 +28,13 @@ export interface SyncDeps {
   onProfileFallback?: (deletedId: string, defaultId: string) => void;
   onRecordRemoved?: (key: string) => void;
   onPlayerDestroyedRefresh?: () => void;
+  canReplay?: (profileId: string) => boolean;
+  canPublish?: (profileId: string) => boolean;
+  onHistoryLoaded?: (profileId: string) => void;
+  onProfileCleaned?: (profileId: string) => void;
+  getIncarnation?: (space: string, profileId: string) => number | undefined;
+  outboxForSpace?: (space: string) => Outbox;
+  getSpace?: () => string;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => number;
   clearTimer?: (id: number) => void;
@@ -69,7 +76,7 @@ export class SyncEngine {
   private readonly slots: Record<string, number | undefined> = {};
   private readonly waiting: Record<string, boolean | undefined> = {};
   private readonly uncertainUntil: Record<string, number | undefined> = {};
-  private readonly deleteAcks: Record<string, number | undefined> = {};
+  private readonly putAcks: Record<string, string | undefined> = Object.create(null);
   private running = true;
   private deleteErrorNotified = false;
   private mutationSeq = 0;
@@ -173,7 +180,7 @@ export class SyncEngine {
       }
       const pending = this.pendingTimelineLoad;
       const fallback = pending && pending.activeId === activeId ? pending : null;
-      if (fallback) switchTimelineProfile(deps.store, null, activeId);
+      if (fallback && (!deps.canPublish || deps.canPublish(activeId))) switchTimelineProfile(deps.store, null, activeId);
       this.pendingTimelineLoad = null;
       this.applyActiveProfileState(activeId);
       if (fallback && fallback.deletedId !== null) {
@@ -188,20 +195,21 @@ export class SyncEngine {
   }
 
   queueFlush(profileId: string, key: string): void {
-    this.scheduleQueuedFlush(this.slotKey(connectionFingerprint(this.deps.getConfig()), profileId, key), LIMITS.SAVE_DEBOUNCE_MS);
+    this.scheduleQueuedFlush(this.slotKey(this.space(), profileId, key), LIMITS.SAVE_DEBOUNCE_MS);
   }
 
   flushDeletions(cb?: () => void): void {
     const deps = this.deps;
-    const space = connectionFingerprint(deps.getConfig());
+    const space = this.space();
     this.runQueue(space, () => deps.deletions.entries(space), (entry, next) => {
       const { profileId, key } = entry;
-      if (!this.profile(profileId)) return false;
+      const profile = this.profile(profileId);
+      if (!profile) return false;
       const token = this.slotKey(space, profileId, key);
       if (this.blocked(token)) return false;
       const intent = deps.deletions.get(profileId, key, space);
       if (!intent || intent.cleared) return false;
-      const acknowledged = this.isAcknowledged(entry, intent);
+      const acknowledged = deps.deletions.isAcknowledged(entry, intent);
       const replayed = this.replay(entry, intent);
       if (intent.replacement || acknowledged) {
         if (intent.replacement && replayed && profileId === deps.profiles.getActiveId()) {
@@ -210,27 +218,34 @@ export class SyncEngine {
         }
         return false;
       }
-      this.runSlot<void>(entry, done => deps.adapter.deleteRecord(profileId, key, done), err => {
-        // Persist the proof before reading any other local state that can fail.
-        if (!err) {
-          this.deleteAcks[token] = intent.stamp;
-          this.deleteErrorNotified = false;
-          try { deps.store.set(this.ackKey(entry), intent.stamp); } catch { this.scheduleRetry(); }
-        }
+      const sameIntent = (current: DeletionIntent | null): boolean => !!current
+        && (current.id ?? current.stamp) === (intent.id ?? intent.stamp) && !current.replacement && !current.cleared;
+      const guard = this.mutationGuard(entry, profile, () => sameIntent(deps.deletions.get(profileId, key, space)), () => {});
+      guard.prepareDelete = version => {
+        try { return guard.current() ? deps.deletions.prepareDelete(entry, intent, version) : 'blocked'; }
+        catch { return 'blocked'; }
+      };
+      this.runSlot<void>(entry, done => {
+        if (deps.adapter.guardedHistory) deps.adapter.deleteRecord(profileId, key, done, guard);
+        else deps.adapter.deleteRecord(profileId, key, done);
+      }, err => {
         const current = deps.deletions.get(profileId, key, space);
-        if (!current || current.stamp !== intent.stamp || current.replacement) return true;
+        if (!current || !sameIntent(current)) return true;
         if (err) {
           if (!this.deleteErrorNotified) {
             this.deleteErrorNotified = true;
             deps.notify(t('sync.deleteError'));
           }
         } else {
+          this.deleteErrorNotified = false;
           try { deps.deletions.update(profileId, key, space, { ...current, acknowledged: true }); }
           catch { this.scheduleRetry(); }
           this.replay(entry, { ...current, acknowledged: true });
         }
         return false;
-      }, next);
+      }, next, () => {
+        if (this.originMatches(entry, profile)) deps.deletions.acknowledge(entry, intent);
+      });
       return true;
     }, cb);
   }
@@ -268,14 +283,26 @@ export class SyncEngine {
 
   flushOutbox(cb?: () => void, force?: boolean): void {
     const deps = this.deps;
-    const space = connectionFingerprint(deps.getConfig());
-    this.runQueue(space, () => deps.outbox.entries().filter(entry => !deps.deletions.has(entry.profileId, entry.key, space)), (entry, next) => {
+    const space = this.space();
+    this.runQueue(space, () => deps.outbox.entries(), (entry, next) => {
       const { profileId, key } = entry;
-      if (!this.profile(profileId)) return false;
+      const profile = this.profile(profileId);
+      if (!profile) return false;
       const token = this.slotKey(space, profileId, key);
       if (this.blocked(token)) return false;
-      const sent = deps.outbox.get(profileId, key);
-      if (!sent || deps.deletions.has(profileId, key, space)) return false;
+      let queued = deps.outbox.getEntry(profileId, key);
+      if (!queued || deps.deletions.has(profileId, key, space)) return false;
+      if (!queued.id) {
+        deps.outbox.put(profileId, key, queued.record);
+        queued = deps.outbox.getEntry(profileId, key);
+        if (!queued?.id) return false;
+      }
+      const sent = queued;
+      if (this.putAcks[token] === sent.id || deps.outbox.isAcknowledged(sent)) {
+        deps.outbox.remove(profileId, key);
+        delete this.putAcks[token];
+        return false;
+      }
       const previous = this.lastFlushAt[token];
       const now = this.now();
       if (!force && previous !== undefined && now - previous < LIMITS.SAVE_DEBOUNCE_MS) {
@@ -283,7 +310,22 @@ export class SyncEngine {
         return false;
       }
       this.lastFlushAt[token] = now;
-      this.runSlot<RecordData>({ profileId, key, space }, done => deps.adapter.putRecord(profileId, key, sent, done), (err, saved) => {
+      const origin = { profileId, key, space };
+      const originOutbox = deps.outboxForSpace ? deps.outboxForSpace(space) : deps.outbox;
+      const confirm = (): void => {
+        try {
+          if (!this.originMatches(origin, profile) || originOutbox.getEntry(profileId, key)?.id !== sent.id
+            || deps.deletions.has(profileId, key, space)) return;
+          this.putAcks[token] = sent.id;
+          originOutbox.acknowledge(sent);
+        } catch { if (this.current(space)) this.scheduleRetry(); }
+      };
+      const guard = this.mutationGuard(origin, profile, () => deps.outbox.getEntry(profileId, key)?.id === sent.id
+        && !deps.deletions.has(profileId, key, space), confirm);
+      this.runSlot<RecordData>(origin, done => {
+        if (deps.adapter.guardedHistory) deps.adapter.putRecord(profileId, key, sent.record, done, guard);
+        else deps.adapter.putRecord(profileId, key, sent.record, done);
+      }, (err, saved) => {
         if (deps.deletions.has(profileId, key, space)) return true;
         if (err || !saved) {
           this.scheduleRetry();
@@ -294,8 +336,8 @@ export class SyncEngine {
           return false;
         }
         this.saveErrorNotified = false;
-        const current = deps.outbox.get(profileId, key);
-        if (current && JSON.stringify(sent) !== JSON.stringify(current)) {
+        const current = deps.outbox.getEntry(profileId, key);
+        if (current?.id !== sent.id) {
           this.queueFlush(profileId, key);
           return false;
         }
@@ -310,9 +352,10 @@ export class SyncEngine {
           log('Warning: acknowledged progress could not be mirrored');
         }
         deps.outbox.remove(profileId, key);
+        delete this.putAcks[token];
         deps.onChange();
         return false;
-      }, next);
+      }, next, deps.adapter.guardedHistory ? undefined : confirm);
       return true;
     }, cb);
   }
@@ -334,11 +377,14 @@ export class SyncEngine {
   }
 
   cleanupLocalProfile(id: string): void {
-    const space = connectionFingerprint(this.deps.getConfig());
+    const space = this.space();
+    const prefix = space + JSON.stringify([id]).slice(0, -1) + ',';
+    Object.keys(this.putAcks).forEach(token => { if (token.indexOf(prefix) === 0) delete this.putAcks[token]; });
     this.deps.outbox.removeProfile(id);
     this.deps.store.remove(KEYS.MIRROR_PREFIX + id);
     deleteTimelineSnapshot(this.deps.store, id);
     this.deps.deletions.removeProfile(id, space);
+    if (this.deps.onProfileCleaned) this.deps.onProfileCleaned(id);
   }
 
   private runPullStep(version: number, step: () => void): void {
@@ -355,9 +401,28 @@ export class SyncEngine {
     return this.deps.profiles.getProfiles().filter(profile => profile.id === id)[0];
   }
 
+  private space(): string {
+    return this.deps.getSpace ? this.deps.getSpace() : connectionFingerprint(this.deps.getConfig());
+  }
+
+  private originMatches(entry: DeletionEntry, profile: Profile): boolean {
+    const read = this.deps.getIncarnation;
+    return (read ? read(entry.space, entry.profileId) : this.profile(entry.profileId)?.createdAt) === profile.createdAt;
+  }
+
+  private mutationGuard(entry: DeletionEntry, profile: Profile, stillWanted: () => boolean, applied: () => void): HistoryMutation {
+    const version = this.stopVersion;
+    return { createdAt: profile.createdAt, applied, current: () => {
+      try {
+        return version === this.stopVersion && this.current(entry.space) && this.profile(entry.profileId)?.createdAt === profile.createdAt
+          && this.originMatches(entry, profile) && stillWanted();
+      } catch { return false; }
+    } };
+  }
+
   private current(space: string): boolean {
     const config = this.deps.getConfig();
-    return this.running && isEnabled(config) && space === connectionFingerprint(config);
+    return this.running && isEnabled(config) && space === this.space();
   }
 
   private slotKey(space: string, profileId: string, key: string): string {
@@ -431,7 +496,7 @@ export class SyncEngine {
   }
 
   private runSlot<T>(entry: DeletionEntry, send: (done: Callback<T>) => void,
-    settle: (err: HttpError | null, data?: T) => boolean, next: () => void): void {
+    settle: (err: HttpError | null, data?: T) => boolean, next: () => void, confirm?: () => void): void {
     const { space, profileId, key } = entry;
     const token = this.slotKey(space, profileId, key);
     const version = this.stopVersion;
@@ -442,6 +507,9 @@ export class SyncEngine {
       if (this.slots[token] !== op) return;
       let wake = version !== this.stopVersion;
       try {
+        if (!err && confirm) {
+          try { confirm(); } catch { if (this.current(space)) this.scheduleRetry(); }
+        }
         // A timeout/disconnect is not proof of ordering. Defer a contrary
         // operation to retry; this is a grace period, not a server fence.
         if (err?.status === 0) this.uncertainUntil[token] = this.now() + LIMITS.RETRY_DELAY_MS;
@@ -483,24 +551,11 @@ export class SyncEngine {
     });
   }
 
-  private ackKey(entry: DeletionEntry): string {
-    return 'lws_ack_' + this.slotKey(entry.space, entry.profileId, entry.key);
-  }
-
-  private isAcknowledged(entry: DeletionEntry, intent: DeletionIntent): boolean {
-    return !!intent.acknowledged || this.deleteAcks[this.slotKey(entry.space, entry.profileId, entry.key)] === intent.stamp
-      || this.deps.store.get(this.ackKey(entry), 0) === intent.stamp;
-  }
-
   private replay(entry: DeletionEntry, intent: DeletionIntent): boolean {
     const deps = this.deps;
     try {
-      const acknowledged = this.isAcknowledged(entry, intent);
+      const acknowledged = deps.deletions.isAcknowledged(entry, intent);
       deps.deletions.replay(entry, { ...intent, acknowledged }, deps.outbox, deps.mirrorFor(entry.profileId));
-      if (acknowledged || intent.replacement) {
-        deps.store.remove(this.ackKey(entry));
-        delete this.deleteAcks[this.slotKey(entry.space, entry.profileId, entry.key)];
-      }
       return true;
     } catch {
       log('Warning: sync intent still needs local replay');
@@ -516,9 +571,10 @@ export class SyncEngine {
   }
 
   private applyActiveProfileState(profileId: string): void {
-    if (!isEnabled(this.deps.getConfig())) return;
+    if (!profileId || !isEnabled(this.deps.getConfig()) || (this.deps.canReplay && !this.deps.canReplay(profileId))) return;
     const space = connectionFingerprint(this.deps.getConfig());
     this.applyPendingDeletions(profileId, space);
+    if (this.deps.canPublish && !this.deps.canPublish(profileId)) return;
     const pendingKeys = this.pendingDeletionKeys(profileId, space);
     const records = this.mirrorRecords(profileId).filter(record => pendingKeys.indexOf(record.key) === -1);
     applyProfileTimeline(this.deps.store, profileId, records);
@@ -537,7 +593,8 @@ export class SyncEngine {
     deps.adapter.listHistory(activeId, LIMITS.HISTORY_LIMIT, (err, records) => this.runPullStep(version, () => {
       try {
         if (err) deps.notify(t('sync.historyReadError'));
-        else if (!Array.isArray(records) || records.some(record => !isValidRecord(record))) deps.notify(t('sync.historyReadError'));
+        else if (!Array.isArray(records) || records.some(record => !isValidRecord(record))
+          || (!records.length && deps.adapter.emptyHistoryAuthoritative === false)) deps.notify(t('sync.historyReadError'));
         else if (deps.profiles.getProfiles().some(profile => profile.id === activeId)) {
           const mirror = deps.mirrorFor(activeId);
           const isDeleting = (profileId: string, key: string): boolean => {
@@ -567,6 +624,7 @@ export class SyncEngine {
           });
           reconcileCloudRecords(records, { profileId: activeId, mirror, outbox: deps.outbox, isProtected });
           mirror.prune(LIMITS.MIRROR_LIMIT);
+          if (deps.onHistoryLoaded) deps.onHistoryLoaded(activeId);
           this.clearMutations(pullSeq);
         }
       } finally {

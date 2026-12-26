@@ -1,5 +1,6 @@
 import { buildContinueItems, toCardData } from './rowModel';
 import { t } from './i18n';
+import { newIntentId } from './storage';
 import type { MirrorRecord } from './types';
 
 export function rowTitle(): string {
@@ -42,7 +43,8 @@ export class ContinueRow {
   private currentLine: LineLike | null = null;
   private currentItems = '';
   private currentKeys: string[] = [];
-  private cards: Array<{ data: unknown; action: RowCardAction }> = [];
+  private cards: Record<string, { id: unknown; source: unknown; action: RowCardAction }> = Object.create(null);
+  private node: unknown = null;
   private currentContext = '';
   private mount = 0;
   private comp: any = null;
@@ -95,16 +97,20 @@ export class ContinueRow {
     this.detach();
 
     const generation = ++this.mount;
+    const registry = this.cards;
     const cards = items.map(record => {
       const data = toCardData(record);
       data.lwsyncProfileId = profileId;
       data.lwsyncSpace = space;
       data.lwsyncMount = generation;
-      return { data, action: { key: record.key, profileId, space } };
+      const token = newIntentId();
+      data.lwsyncCardToken = token;
+      registry[token] = { id: data.id, source: data.source, action: { key: record.key, profileId, space } };
+      return data;
     });
     const line = new Lampa.InteractionLine({
       title: rowTitle(),
-      results: cards.map(card => card.data),
+      results: cards,
       noimage: true,
       more: false,
     }, {
@@ -116,6 +122,7 @@ export class ContinueRow {
     this.wire(line, comp);
     const html = line.render();
     html.addClass(this.markerClass);
+    html.each((index: number, node: unknown) => { if (index === 0) this.node = node; });
     this.decorate(html);
     this.insert(html, context.render);
 
@@ -138,7 +145,6 @@ export class ContinueRow {
     this.currentLine = line;
     this.currentItems = itemsKey;
     this.currentContext = contextKey;
-    this.cards = cards;
     this.currentKeys = itemKeys;
     this.deferred = false;
     try {
@@ -156,15 +162,19 @@ export class ContinueRow {
 
   actionFor(card: unknown): RowCardAction | null {
     const mounted = this.mainContext();
-    if (!mounted || !this.currentLine || mounted.comp !== this.comp
+    if (!mounted || !card || typeof card !== 'object' || !this.currentLine || !this.node || mounted.comp !== this.comp
       || this.comp.items.indexOf(this.currentLine) === -1) return null;
-    const owned = this.cards.filter(item => item.data === card)[0];
-    if (!owned || !this.deps.getShowRow()) return null;
+    let present = false;
+    mounted.render.find('.' + this.markerClass).each((_index: number, node: unknown) => { if (node === this.node) present = true; });
+    if (!present || !this.deps.getShowRow()) return null;
+    const data = card as Record<string, unknown>;
+    const own = Object.prototype.hasOwnProperty;
+    if (!own.call(data, 'lwsyncCardToken') || typeof data.lwsyncCardToken !== 'string') return null;
+    const owned = this.cards[data.lwsyncCardToken];
+    if (!owned || owned.id !== data.id || owned.source !== data.source) return null;
     const action = owned.action;
     if (this.deps.getProfileId && action.profileId !== this.deps.getProfileId()) return null;
     if (this.deps.getSpace && action.space !== this.deps.getSpace()) return null;
-    const data = card as Record<string, unknown>;
-    const own = Object.prototype.hasOwnProperty;
     if (!own.call(data, 'lwsyncProfileId') || data.lwsyncProfileId !== action.profileId
       || !own.call(data, 'lwsyncSpace') || data.lwsyncSpace !== action.space
       || !own.call(data, 'lwsyncMount') || data.lwsyncMount !== this.mount) return null;
@@ -199,7 +209,8 @@ export class ContinueRow {
     this.currentLine = null;
     this.currentItems = '';
     this.currentContext = '';
-    this.cards = [];
+    this.cards = Object.create(null);
+    this.node = null;
     this.currentKeys = [];
     this.comp = null;
     this.deferred = false;

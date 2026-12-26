@@ -54,7 +54,10 @@ export function mergeCloudRecords(records: RecordData[], deps: MergeDeps): { app
     if (deps.isDeleting && deps.isDeleting(deps.profileId, record.key)) continue;
     if (deps.outbox.get(deps.profileId, record.key)) continue;
     const existing = deps.mirror.get(record.key);
-    if (existing && existing.started === true && record.completed) continue;
+    // A next-episode placeholder is a local replacement, not progress to
+    // compare against cloud time from a different episode or clock.
+    const replaced = existing?.replacedEpisode;
+    if (existing?.started === true && (record.completed || (replaced && record.season === replaced.season && record.episode === replaced.episode))) continue;
     if (existing && Number(existing.updatedAt) >= Number(record.updatedAt)) continue;
 
     const duration = record.duration;

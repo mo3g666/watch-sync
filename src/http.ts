@@ -8,6 +8,7 @@ export interface HttpRequestOptions {
   data?: unknown;
   timeoutMs?: number;
   onEtag?: (etag: string | null) => void;
+  finalHistoryMutation?: boolean;
 }
 
 export function httpJson<T>(opts: HttpRequestOptions, cb: Callback<T>): void {

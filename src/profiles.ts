@@ -56,8 +56,8 @@ export class ProfileManager {
   private activeId = '';
 
   constructor(private readonly adapter: StorageAdapter, private readonly store: KeyValueStore,
-    private readonly onAuthoritativeProfiles?: (profiles: Profile[]) => void) {
-    this.restoreActive();
+    private readonly onAuthoritativeProfiles?: (profiles: Profile[]) => void, restore = true) {
+    if (restore) this.restoreActive();
   }
 
   private restoreActive(): void {
@@ -77,7 +77,10 @@ export class ProfileManager {
         return cb(localError(0, t('sync.profilesReadError')));
       }
       const loaded = copyProfiles(state.profiles);
-      try { if (this.onAuthoritativeProfiles) this.onAuthoritativeProfiles(loaded); }
+      try {
+        if (this.onAuthoritativeProfiles && (loaded.length > 0 || !this.adapter.createInitialProfile
+          || this.adapter.emptyHistoryAuthoritative === false)) this.onAuthoritativeProfiles(loaded);
+      }
       catch {
         this.profiles = [];
         this.defaultId = null;
@@ -91,6 +94,12 @@ export class ProfileManager {
           avatar: 'a1',
           createdAt: Date.now(),
         };
+        if (this.adapter.createInitialProfile) {
+          return this.loadRequest<void>(done => this.adapter.createInitialProfile!(profile, done), err => {
+            if (err) return cb(err);
+            this.loadState(cb, false);
+          });
+        }
         this.loadRequest<void>(done => this.adapter.putProfile(profile, done), putErr => {
           if (putErr) return cb(putErr);
           this.loadRequest<void>(done => this.adapter.setDefault(profile.id, done), defaultErr => {
@@ -226,6 +235,14 @@ export class ProfileManager {
       createdAt: existing.createdAt,
     };
     if (existing.updatedAt !== undefined) updated.updatedAt = existing.updatedAt;
+    if (this.adapter.renameProfile) {
+      return this.adapter.renameProfile(updated, err => {
+        if (err) return cb(err);
+        const current = this.indexOf(updated.id);
+        if (current !== -1 && this.profiles[current].createdAt === updated.createdAt) this.profiles[current] = updated;
+        cb(null);
+      });
+    }
     this.adapter.putProfile(updated, err => {
       if (err) return cb(err);
       const currentIndex = this.indexOf(updated.id);

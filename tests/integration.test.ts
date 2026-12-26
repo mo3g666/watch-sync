@@ -31,6 +31,7 @@ function setup(appReady: boolean, configured = true) {
       if (path === 'profiles.json') return opts.success({ main });
       if (path === 'meta/default.json') return opts.success('main');
       if (path === 'history.json' || path === 'history/main.json') return opts.success({});
+      if (path === 'profiles/main.json') return opts.success(main);
     }
     if (opts.type === 'PUT' && path === 'history/main/tmdb_123.json') {
       return opts.success({ ...JSON.parse(opts.data!), updatedAt: 2 });
@@ -99,6 +100,8 @@ function filmDatabase(remoteProfiles: Record<string, typeof main>, records: Reco
     const url = new URL(opts.url);
     const path = url.pathname.substring('/lampa_sync/secret/'.length);
     if (path === 'profiles.json') return opts.success({ ...remoteProfiles });
+    const profilePath = /^profiles\/([^/.]+)\.json$/.exec(path);
+    if (profilePath && opts.type === 'GET') return opts.success(remoteProfiles[profilePath[1]] || null);
     if (path === 'meta/default.json') return opts.success('main');
     if (path === 'history.json') return opts.success(null);
     const match = /^history\/([^/.]+)(\/tmdb_123)?\.json$/.exec(path);
@@ -111,12 +114,66 @@ function filmDatabase(remoteProfiles: Record<string, typeof main>, records: Reco
       return opts.success(saved);
     }
     const row = records[id];
-    opts.success(row ? { tmdb_123: { ...row } } : null);
+    opts.success(row ? (match[2] ? { ...row } : { tmdb_123: { ...row } }) : null);
   };
 }
 
 function currentCard(host: ReturnType<typeof setup>): any {
   return host.interactionLines[host.interactionLines.length - 1].opts.results![0];
+}
+
+function pocketFixture() {
+  const host = setup(false);
+  Object.assign(host.sandboxGlobals, { Date });
+  const url = 'https://pb.test';
+  const space = connectionFingerprint({ backend: 'pocketbase', url, key: 'secret' });
+  const local = (key: string) => connectionStorageKey(space, key);
+  const profile = 'lwsdefault00001';
+  const secondId = 'lwssecond000001';
+  host.storageSet('lws_backend', 'pocketbase');
+  host.storageSet('lws_url', url);
+  const first = { id: profile, name: 'Основной', avatar: 'a1', created: '2026-01-01 00:00:00.001Z' };
+  let second = { id: secondId, name: 'Второй', avatar: 'a2', created: '2026-01-01 00:00:00.002Z' };
+  const row = { ...film, id: 'historyrow00001', profile: secondId, content_id: film.id, content_key: film.key,
+    updated: '2026-01-02 00:00:00.002Z' };
+  const db = { row: { ...row } as typeof row | undefined };
+  const state = { hidden: false, truncated: false, hideHistory: false, lookupEmpty: false, deferLookup: false };
+  let finish: (() => void) | undefined;
+  host.storageSet(local('lws_active_profile'), secondId);
+  host.onAjax = opts => {
+    const request = new URL(opts.url);
+    const path = request.pathname;
+    const size = Number(request.searchParams.get('perPage'));
+    const page = (items: unknown[], total = items.length) => opts.success({ page: 1, perPage: size,
+      totalItems: total, totalPages: Math.ceil(total / size), items });
+    if (path.endsWith('/sync_profiles/records')) {
+      return state.hidden ? page([]) : state.truncated ? page([first], 2) : page([first, second]);
+    }
+    if (path.endsWith('/sync_settings/records/lwssyncsettings')) {
+      return state.hidden ? opts.error({ status: 404 }) : opts.success({ id: 'lwssyncsettings', default_profile: profile });
+    }
+    if (path.endsWith('/sync_profiles/records/' + secondId)) return opts.success(second);
+    if (path.endsWith('/sync_history/records') && opts.type === 'GET') {
+      if (size === 1 && state.deferLookup) {
+        finish = () => page(db.row ? [{ ...db.row }] : []);
+        return;
+      }
+      if (size === 1 && state.lookupEmpty) return page([]);
+      return page(!state.hideHistory && db.row ? [{ ...db.row }] : []);
+    }
+    if (path.endsWith('/sync_history/records/' + row.id)) {
+      if (opts.type === 'GET') return opts.success(db.row);
+      if (opts.type === 'DELETE') db.row = undefined;
+      if (opts.type === 'PATCH') db.row = { ...db.row!, ...JSON.parse(opts.data!), updated: '2026-01-03 00:00:00.002Z' };
+      return opts.success(db.row);
+    }
+    throw Error('Unexpected PocketBase fixture request: ' + opts.type + ' ' + path);
+  };
+  return { host, local, secondId, state, db, space, release: () => finish!(),
+    recreate: () => {
+      second = { ...second, created: '2026-01-02 00:00:00.004Z' };
+      db.row = { ...row, time: 410, updated: '2026-01-04 00:00:00.002Z' };
+    } };
 }
 
 function removeCard(host: ReturnType<typeof setup>, card = currentCard(host)): void {
@@ -529,9 +586,11 @@ describe('plugin bundle integration', () => {
       const path = url.pathname.slice('/lampa_sync/secret/'.length);
       if (opts.type === 'GET') {
         if (path === 'profiles.json') return opts.success({ main });
+        if (path === 'profiles/main.json') return opts.success(main);
         if (path === 'meta/default.json') return opts.success('main');
         if (path === 'history.json') return opts.success({});
         if (path === 'history/main.json') return opts.success(remote);
+        if (path === 'history/main/tmdb_123.json') return opts.success(remote.tmdb_123 || null);
       }
       if (opts.type === 'DELETE' && path === 'history/main/tmdb_123.json') {
         delete remote.tmdb_123;
@@ -573,6 +632,7 @@ describe('plugin bundle integration', () => {
         return opts.success(db.tmdb_123);
       }
       if (url.pathname.endsWith('/profiles.json')) return opts.success({ main });
+      if (url.pathname.endsWith('/profiles/main.json')) return opts.success(main);
       if (url.pathname.endsWith('/meta/default.json')) return opts.success('main');
       if (url.pathname.endsWith('/history/main.json') && url.search) {
         if (db === b && !finishB) { finishB = () => opts.success({ ...b }); return; }
@@ -594,7 +654,7 @@ describe('plugin bundle integration', () => {
     const currentB = card();
     expect(currentB.lwsync.time).toBe(230);
     remove(Object.create(currentB));
-    remove({ ...currentB });
+    remove({ ...currentB, lwsyncCardToken: 'foreign' });
     host.emitTimelineUpdate('h1', { time: 500, duration: 1000 });
     expect(host.storageGet(scoped('lws_outbox'))).toMatchObject({ main: { tmdb_123: { time: 160 } } });
     expect(host.storageGet(scoped('lws_outbox', 'https://other.test'))).toBeUndefined();
@@ -621,6 +681,226 @@ describe('plugin bundle integration', () => {
     choose(host, 'Второй');
     expect(host.storageGet('file_view_cub')).toEqual({ native: { time: 3 } });
     expect(host.storageGet('favorite')).toEqual({ history: ['native'] });
+  });
+
+  it('fails closed when the scoped active profile cannot be read during reconnect', () => {
+    const host = setup(false);
+    const a = { main: { ...film } };
+    const b = { main: { ...film, time: 230 } };
+    const respondA = filmDatabase({ main }, a);
+    const respondB = filmDatabase({ main }, b);
+    host.onAjax = opts => (new URL(opts.url).hostname === 'fb.test' ? respondA : respondB)(opts);
+    host.emitApp({ type: 'ready' });
+    const url = 'https://other.test';
+    const { updatedAt, ...draft } = b.main;
+    host.storageSet(scoped('lws_active_profile', url), 'main');
+    vm.runInNewContext('Lampa.Storage.set(' + JSON.stringify(scoped('lws_outbox', url)) + ', '
+      + JSON.stringify({ main: { tmdb_123: draft } }) + ')', host.sandboxGlobals);
+    const get = host.Lampa.Storage.get;
+    let fail = true;
+    host.Lampa.Storage.get = (key, def) => {
+      if (fail && key === scoped('lws_active_profile', url)) { fail = false; throw Error('read'); }
+      return get(key, def);
+    };
+    try { change(host, 'lws_url', url); } catch { /* Continue with the next settings event. */ }
+    change(host, 'lws_row', false);
+    expect(a.main).toEqual(film);
+    expect(b.main.time).toBe(230);
+    expect(host.ajaxCalls.filter(call => call.type === 'PUT').map(call => new URL(call.url).hostname)).toEqual(['other.test']);
+    expect(host.storageGet(scoped('lws_outbox', url))).toEqual({});
+    expect(host.storageGet(scoped('lws_outbox')) || {}).toEqual({});
+  });
+
+  it.each(['restart session', 'switch away and back', 'reply in other space', 'timeout'])('preserves new cloud progress after DELETE with %s', mode => {
+    const host = setup(false);
+    Object.assign(host.sandboxGlobals, { Date });
+    const db: Record<string, typeof film | undefined> = { main: { ...film } };
+    const respond = filmDatabase({ main }, db);
+    let reply!: () => void;
+    host.onAjax = opts => {
+      const { hostname, pathname } = new URL(opts.url);
+      if (pathname.endsWith('/profiles/main.json')) return opts.success(main);
+      if (hostname === 'other.test' && pathname.endsWith('/history/main.json')) return opts.success(null);
+      if (opts.type === 'DELETE' && !reply) {
+        delete db.main;
+        reply = () => mode === 'timeout' ? opts.error({ status: 0 }) : opts.success(null);
+        return;
+      }
+      respond(opts);
+    };
+    host.emitApp({ type: 'ready' });
+    removeCard(host);
+    expect(db.main).toBeUndefined();
+    if (mode === 'restart session') change(host, 'lws_enabled', false);
+    if (mode.indexOf('space') !== -1 || mode.indexOf('switch') !== -1) change(host, 'lws_url', 'https://other.test');
+    db.main = { ...film, time: 460, updatedAt: 200 };
+    if (mode === 'restart session') change(host, 'lws_enabled', true);
+    if (mode === 'switch away and back') change(host, 'lws_url', 'https://fb.test');
+    reply();
+    if (mode === 'reply in other space') change(host, 'lws_url', 'https://fb.test');
+    vi.advanceTimersByTime(120000);
+    expect(host.ajaxCalls.filter(call => call.type === 'DELETE')).toHaveLength(1);
+    expect(db.main).toMatchObject({ time: 460 });
+    expect(currentCard(host).lwsync.time).toBe(460);
+    expect(host.storageGet('lws_deletes')).toEqual({});
+  });
+
+  it('does not replay a confirmed PUT after a quota failure and restart', () => {
+    const host = setup(false);
+    const db = { main: { ...film } };
+    const respond = filmDatabase({ main }, db);
+    host.onAjax = respond;
+    host.emitApp({ type: 'ready' });
+    host.emitPlayer('start', { card: { id: 123, title: 'BB' }, timeline: { hash: 'h1' } });
+    host.emitTimelineUpdate('h1', { time: 160, duration: 1000 });
+    const set = host.Lampa.Storage.set;
+    host.Lampa.Storage.set = (key, value) => {
+      if (key === scoped('lws_outbox')) throw Error('quota');
+      set(key, value);
+    };
+    host.emitPlayer('destroy');
+    expect(db.main.time).toBe(160);
+    expect(host.storageGet(scoped('lws_outbox'))).toMatchObject({ main: { tmdb_123: { time: 160 } } });
+    db.main = { ...film, time: 460, updatedAt: db.main.updatedAt + 1 };
+    const next = restart(host);
+    next.onAjax = respond;
+    next.emitApp({ type: 'ready' });
+    expect(next.ajaxCalls.filter(call => call.type === 'PUT')).toHaveLength(0);
+    expect(db.main.time).toBe(460);
+    expect(currentCard(next).lwsync.time).toBe(460);
+    expect(next.storageGet(scoped('lws_outbox'))).toEqual({});
+  });
+
+  it('lets only one of two delayed Firebase bootstraps establish the generation', () => {
+    const a = setup(false);
+    const b = setup(false);
+    let profile: typeof main | undefined;
+    let defaultId: string | null = null;
+    const waiting: Array<() => void> = [];
+    const respond: typeof a.onAjax = opts => {
+      const path = new URL(opts.url).pathname;
+      if (path.endsWith('/profiles.json')) return opts.success(profile ? { main: profile } : null);
+      if (path.endsWith('/meta/default.json')) {
+        if (opts.type === 'PUT') defaultId = JSON.parse(opts.data!);
+        return opts.success(defaultId);
+      }
+      if (path.endsWith('/profiles/main.json') && opts.type === 'PUT') {
+        waiting.push(() => {
+          if (opts.headers?.['If-Match'] === 'null_etag' && profile) return opts.error({ status: 412 });
+          profile = JSON.parse(opts.data!);
+          opts.success(profile);
+        });
+        return;
+      }
+      if (path.endsWith('/profiles/main.json')) return opts.success(profile || null);
+      if (opts.type === 'PUT') return opts.error({ status: 503 });
+      return opts.success(null);
+    };
+    a.onAjax = b.onAjax = respond;
+    Object.assign(a.sandboxGlobals, { Date: class extends Date { static now() { return 1000; } } });
+    Object.assign(b.sandboxGlobals, { Date: class extends Date { static now() { return 2000; } } });
+    a.emitApp({ type: 'ready' });
+    vi.advanceTimersByTime(1);
+    b.emitApp({ type: 'ready' });
+    expect(waiting).toHaveLength(2);
+    waiting[0]();
+    const winner = profile!.createdAt;
+    a.emitPlayer('start', { card: { id: 123, title: 'BB' }, timeline: { hash: 'h1' } });
+    a.emitTimelineUpdate('h1', { time: 150, duration: 1000 });
+    waiting[1]();
+    a.emitPlayer('destroy');
+    expect(profile!.createdAt).toBe(winner);
+    expect(a.storageGet(scoped('lws_outbox'))).toMatchObject({ main: { tmdb_123: { time: 150 } } });
+    expect(a.storageGet(scoped('lws_mirror_main'))).toMatchObject({ tmdb_123: { time: 150 } });
+    expect(b.storageGet(scoped('lws_profile_incarnations'))).toEqual({ main: winner });
+  });
+
+  it.each(['DELETE', 'PUT'])('does not continue a delayed PocketBase %s lookup into a recreated profile', method => {
+    const { host, local, secondId, state, db, recreate, release } = pocketFixture();
+    host.emitApp({ type: 'ready' });
+    state.deferLookup = true;
+    if (method === 'DELETE') removeCard(host);
+    else {
+      host.emitPlayer('start', { card: { id: 123, title: 'BB' }, timeline: { hash: 'h1' } });
+      host.emitTimelineUpdate('h1', { time: 160, duration: 1000 });
+      vi.advanceTimersByTime(15000);
+    }
+    expect(host.ajaxCalls.some(call => new URL(call.url).searchParams.get('perPage') === '1')).toBe(true);
+    recreate();
+    host.emitPlayer('destroy');
+    expect(host.storageGet<Record<string, number>>(local('lws_profile_incarnations'))[secondId]).toBe(Date.UTC(2026, 0, 2, 0, 0, 0, 4));
+    release();
+    expect(db.row).toMatchObject({ time: 410 });
+    expect(host.ajaxCalls.filter(call => ['PATCH', 'POST', 'DELETE'].includes(call.type))).toEqual([]);
+    expect(host.storageGet(local('lws_outbox')) || {}).toEqual({});
+    expect(host.storageGet('lws_deletes') || {}).toEqual({});
+    expect(currentCard(host).lwsync.time).toBe(410);
+  });
+
+  it.each(['hidden', 'truncated'])('preserves the pending draft through a %s PocketBase profile list', mode => {
+    const { host, local, secondId, state, db } = pocketFixture();
+    host.emitApp({ type: 'ready' });
+    state[mode as 'hidden' | 'truncated'] = true;
+    host.emitPlayer('start', { card: { id: 123, title: 'BB' }, timeline: { hash: 'h1' } });
+    host.emitTimelineUpdate('h1', { time: 160, duration: 1000 });
+    host.emitPlayer('destroy');
+    expect(host.storageGet(local('lws_outbox'))).toMatchObject({ [secondId]: { tmdb_123: { time: 160 } } });
+    expect(db.row?.time).toBe(120);
+    state[mode as 'hidden' | 'truncated'] = false;
+    host.emitPlayer('destroy');
+    expect(db.row?.time).toBe(160);
+    expect(host.storageGet(local('lws_mirror_' + secondId))).toMatchObject({ tmdb_123: { time: 160, pending: false } });
+    expect(host.storageGet(local('lws_outbox'))).toEqual({});
+  });
+
+  it('does not reconcile an empty PocketBase history or confirm a masked DELETE lookup', () => {
+    const { host, local, secondId, state, db, space } = pocketFixture();
+    host.emitApp({ type: 'ready' });
+    state.hideHistory = true;
+    host.emitPlayer('destroy');
+    expect(host.storageGet(local('lws_mirror_' + secondId))).toMatchObject({ tmdb_123: { time: 120 } });
+    expect(host.storageGet('favorite')).toMatchObject({ history: [123] });
+    state.lookupEmpty = true;
+    removeCard(host);
+    expect(host.storageGet('lws_deletes')).toMatchObject({ [space]: { [secondId]: { tmdb_123: { id: expect.any(String) } } } });
+    expect(db.row?.time).toBe(120);
+    expect(host.ajaxCalls.filter(call => call.type === 'DELETE')).toHaveLength(0);
+    state.lookupEmpty = state.hideHistory = false;
+    vi.advanceTimersByTime(6000);
+    expect(db.row).toBeUndefined();
+    expect(host.storageGet('lws_deletes')).toEqual({});
+  });
+
+  it.each(['cold', 'upgrade', 'new URL'])('preserves native data before a verified history on %s', mode => {
+    const host = setup(false);
+    if (mode === 'upgrade') host.storageSet('lws_active_profile', 'main');
+    if (mode === 'new URL') host.emitApp({ type: 'ready' });
+    const timeline = { native: { time: 177 } };
+    const favorite = { history: [1], like: [2], card: [{ id: 1 }, { id: 2 }] };
+    host.storageSet('file_view', timeline);
+    host.storageSet('favorite', favorite);
+    let reject!: () => void;
+    host.onAjax = opts => { reject = () => opts.error({ status: 503 }); };
+    if (mode === 'new URL') change(host, 'lws_url', 'https://new.test');
+    else host.emitApp({ type: 'ready' });
+    expect(host.storageGet('file_view')).toEqual(timeline);
+    expect(host.storageGet('favorite')).toEqual(favorite);
+    reject();
+    expect(host.storageGet('file_view')).toEqual(timeline);
+    expect(host.storageGet('favorite')).toEqual(favorite);
+  });
+
+  it('does not rewrite unrelated bookmarks when favorite cannot be read', () => {
+    const host = setup(false);
+    const favorite = { history: [1], like: [2], card: [{ id: 1 }, { id: 2 }] };
+    host.storageSet('favorite', favorite);
+    const get = host.Lampa.Storage.get;
+    host.Lampa.Storage.get = (key, def) => {
+      if (key === 'favorite') throw Error('read');
+      return get(key, def);
+    };
+    host.emitApp({ type: 'ready' });
+    expect(host.storageGet('favorite')).toEqual(favorite);
   });
 
   it('replays a confirmed DELETE after an offline restart despite failed outbox, mirror and journal writes', () => {
@@ -678,7 +958,75 @@ describe('plugin bundle integration', () => {
     expect(currentCard(host).lwsync).toMatchObject({ season: 1, episode: 5, time: 0, started: true });
   });
 
-  it('remounts identical records on profile change and only the new profile card removes its record', () => {
+  it('does not resurrect A after DELETE when late ready, playdata and destroy arrive during B', () => {
+    const host = setup(false);
+    const records: Record<string, typeof film> = { tmdb_123: { ...film } };
+    host.onAjax = opts => {
+      const { pathname } = new URL(opts.url);
+      if (pathname.endsWith('/profiles.json')) return opts.success({ main });
+      if (pathname.endsWith('/profiles/main.json')) return opts.success(main);
+      if (pathname.endsWith('/meta/default.json')) return opts.success('main');
+      if (pathname.endsWith('/history/main.json')) return opts.success({ ...records });
+      const key = /\/history\/main\/([^/]+)\.json$/.exec(pathname)?.[1];
+      if (!key) return opts.success(null);
+      if (opts.type === 'DELETE') { delete records[key]; return opts.success(null); }
+      if (opts.type === 'PUT') records[key] = { ...JSON.parse(opts.data!), updatedAt: Date.now() };
+      return opts.success(records[key] || null);
+    };
+    host.emitApp({ type: 'ready' });
+    const a = { card: { id: 123, title: 'BB' }, timeline: { hash: 'h1' } };
+    const b = { card: { id: 456, title: 'Second' }, timeline: { hash: 'h2' } };
+    host.emitPlayer('start', a);
+    removeCard(host);
+    host.emitPlayer('start', b);
+    host.emitPlayer('ready', a);
+    host.emitTimelineUpdate('h1', { time: 160, duration: 1000 });
+    host.emitPlayer('destroy', a);
+    host.emitTimelineUpdate('h2', { time: 240, duration: 1000 });
+    vi.advanceTimersByTime(60000);
+    expect(records.tmdb_123).toBeUndefined();
+    expect(records.tmdb_456).toMatchObject({ time: 240 });
+    expect(host.storageGet(scoped('lws_outbox'))).toEqual({});
+    expect(currentCard(host).lwsync.key).toBe('tmdb_456');
+  });
+
+  it('keeps the next-episode barrier across restart without sending the old DELETE', () => {
+    const host = setup(false);
+    const db = { main: { ...film, season: 1, episode: 4, updatedAt: 4102444800000 } };
+    const respond = filmDatabase({ main }, db);
+    host.onAjax = opts => opts.type === 'DELETE' ? opts.error({ status: 503 }) : respond(opts);
+    host.emitApp({ type: 'ready' });
+    removeCard(host);
+    const nextEpisode = { card: { id: 123, title: 'BB' }, season: 1, episode: 5, timeline: { hash: 'h2' } };
+    host.emitPlayer('start', nextEpisode);
+    host.emitPlayer('destroy');
+    expect(currentCard(host).lwsync).toMatchObject({ season: 1, episode: 5, started: true, time: 0 });
+    const next = restart(host);
+    next.onAjax = respond;
+    next.emitApp({ type: 'ready' });
+    expect(currentCard(next).lwsync).toMatchObject({ episode: 5, started: true });
+    expect(next.ajaxCalls.filter(call => call.type === 'DELETE' || call.type === 'PUT')).toEqual([]);
+    next.emitPlayer('start', nextEpisode);
+    next.emitTimelineUpdate('h2', { time: 240, duration: 1000 });
+    next.emitPlayer('destroy');
+    expect(db.main).toMatchObject({ episode: 5, hash: 'h2', time: 240 });
+    expect(next.ajaxCalls.filter(call => call.type === 'DELETE')).toEqual([]);
+    expect(next.storageGet(scoped('lws_outbox'))).toEqual({});
+  });
+
+  it('rejects a matching token when the DOM line has been detached', () => {
+    const host = setup(false);
+    const db = { main: { ...film } };
+    host.onAjax = filmDatabase({ main }, db);
+    host.emitApp({ type: 'ready' });
+    const card = currentCard(host);
+    host.$('.lwsync-row').remove();
+    removeCard(host, card);
+    expect(db.main).toEqual(film);
+    expect(host.ajaxCalls.filter(call => call.type === 'DELETE')).toEqual([]);
+  });
+
+  it('remounts identical records on profile change and accepts copies only from the live mount', () => {
     const host = setup(false);
     const db = { main: { ...film }, p2: { ...film } };
     host.onAjax = filmDatabase({ main, p2 }, db);
@@ -688,9 +1036,9 @@ describe('plugin bundle integration', () => {
     choose(host, 'Второй');
     expect(currentCard(host)).not.toBe(old);
     expect(currentCard(host).lwsyncProfileId).toBe('p2');
-    removeCard(host, old);
+    removeCard(host, { ...old });
     expect(db.p2).toEqual(film);
-    removeCard(host);
+    removeCard(host, { ...currentCard(host) });
     expect(db.p2).toBeUndefined();
     expect(db.main).toEqual(film);
   });

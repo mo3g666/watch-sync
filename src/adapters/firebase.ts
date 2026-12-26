@@ -2,13 +2,14 @@ import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
 import { log } from '../log';
-import { isValidRecord } from '../metadata';
-import type { AdapterConfig, BackendState, Callback, CleanupGate, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
+import { normalizeCloudRecord } from '../metadata';
+import type { AdapterConfig, BackendState, Callback, CleanupGate, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 type Nodes<T> = Record<string, T | null>;
 type StoredRecord = Omit<RecordData, 'key'> & { key?: string | null };
 
 const invalidResponse = { status: 0, message: 'Invalid Firebase response' };
+const staleMutation = { status: 409, message: 'Stale Firebase mutation' };
 
 function dictionary(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -41,8 +42,7 @@ function inOrder(items: string[], visit: (item: string, next: Callback<void>) =>
 
 function historyRecord(key: string, raw: unknown): RecordData | null {
   if (!pathId(key) || !dictionary(raw) || (raw.key != null && raw.key !== key)) return null;
-  const record = { ...raw, key };
-  return isValidRecord(record) ? record : null;
+  return normalizeCloudRecord({ ...raw, key });
 }
 
 function historyList(nodes: Nodes<StoredRecord> | null | undefined): RecordData[] | null {
@@ -59,6 +59,7 @@ function historyList(nodes: Nodes<StoredRecord> | null | undefined): RecordData[
 
 export class FirebaseAdapter implements StorageAdapter {
   readonly initialProfileId = 'main';
+  readonly guardedHistory = true;
   private readonly base: string | null;
 
   constructor(config: AdapterConfig, private readonly http: typeof httpJson = httpJson, private readonly now: () => number = () => Date.now()) {
@@ -67,7 +68,7 @@ export class FirebaseAdapter implements StorageAdapter {
   }
 
   private request<T>(method: HttpRequestOptions['method'], parts: string[], cb: Callback<T>, query = '', data?: unknown,
-    headers?: HttpRequestOptions['headers'], onEtag?: HttpRequestOptions['onEtag']): void {
+    headers?: HttpRequestOptions['headers'], onEtag?: HttpRequestOptions['onEtag'], finalHistoryMutation?: boolean): void {
     const path = encodePath(parts);
     if (this.base === null || path === null) {
       cb({ status: 0, message: 'Invalid Firebase path' });
@@ -77,6 +78,7 @@ export class FirebaseAdapter implements StorageAdapter {
     if (data !== undefined) opts.data = data;
     if (headers) opts.headers = headers;
     if (onEtag) opts.onEtag = onEtag;
+    if (finalHistoryMutation) opts.finalHistoryMutation = true;
     this.http<T>(opts, cb);
   }
 
@@ -104,6 +106,21 @@ export class FirebaseAdapter implements StorageAdapter {
 
   putProfile(profile: Profile, cb: Callback<void>): void {
     this.request('PUT', ['profiles', profile.id], err => cb(err), '', profile);
+  }
+
+  createInitialProfile(profile: Profile, cb: Callback<void>): void {
+    this.request('PUT', ['profiles', profile.id], err => cb(err?.status === 412 ? null : err), '', profile, { 'If-Match': 'null_etag' });
+  }
+
+  renameProfile(profile: Profile, cb: Callback<void>): void {
+    const path = ['profiles', profile.id];
+    let tag: string | null = null;
+    this.request('GET', path, (err, raw) => {
+      if (err) return cb(err);
+      if (!dictionary(raw) || raw.createdAt !== profile.createdAt || (raw.id != null && raw.id !== profile.id)) return cb(staleMutation);
+      if (!tag) return cb({ status: 0, message: 'Firebase profile ETag unavailable' });
+      this.request('PUT', path, putErr => cb(putErr), '', { ...raw, name: profile.name }, { 'If-Match': tag });
+    }, '', undefined, { 'X-Firebase-ETag': 'true' }, etag => { tag = etag; });
   }
 
   deleteProfile(id: string, cb: Callback<void>): void {
@@ -135,24 +152,59 @@ export class FirebaseAdapter implements StorageAdapter {
     }, '?orderBy=%22updatedAt%22&limitToLast=' + limit);
   }
 
-  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>): void {
-    const path = ['history', profileId, key];
-    const data = { ...record, updatedAt: { '.sv': 'timestamp' } };
-    this.request<RecordData | null>('PUT', path, (err, saved) => {
+  private checkProfile(profileId: string, guard: HistoryMutation, cb: Callback<void>): void {
+    if (!guard.current()) return cb(staleMutation);
+    this.request('GET', ['profiles', profileId], (err, profile) => {
       if (err) return cb(err);
-      const parsed = historyRecord(key, saved);
-      if (parsed) return cb(null, parsed);
-      this.request('GET', path, (readErr, data) => {
-        if (readErr) return cb(readErr);
-        const confirmed = historyRecord(key, data);
-        if (!confirmed) return cb(invalidResponse);
-        cb(null, confirmed);
-      });
-    }, '', data);
+      if (!guard.current() || !dictionary(profile) || (profile.id != null && profile.id !== profileId)
+        || profile.createdAt !== guard.createdAt) return cb(staleMutation);
+      cb(null);
+    });
   }
 
-  deleteRecord(profileId: string, key: string, cb: Callback<void>): void {
-    this.request('DELETE', ['history', profileId, key], err => cb(err));
+  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void {
+    const path = ['history', profileId, key];
+    const data = { ...record, updatedAt: { '.sv': 'timestamp' } };
+    const put: Callback<void> = checkErr => {
+      if (checkErr) return cb(checkErr);
+      if (guard && !guard.current()) return cb(staleMutation);
+      this.request<RecordData | null>('PUT', path, (err, saved) => {
+        if (err) return cb(err);
+        if (guard) guard.applied();
+        const parsed = historyRecord(key, saved);
+        if (parsed) return cb(null, parsed);
+        if (guard && !guard.current()) return cb(null);
+        this.request('GET', path, (readErr, data) => {
+          if (readErr) return cb(readErr);
+          const confirmed = historyRecord(key, data);
+          if (!confirmed) return cb(invalidResponse);
+          cb(null, confirmed);
+        });
+      }, '', data, undefined, undefined, !!guard);
+    };
+    if (guard) this.checkProfile(profileId, guard, put);
+    else put(null);
+  }
+
+  deleteRecord(profileId: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void {
+    const path = ['history', profileId, key];
+    if (!guard) return this.request('DELETE', path, err => cb(err));
+    if (!guard.current()) return cb(staleMutation);
+    let etag: string | null = null;
+    this.request('GET', path, (readErr, raw) => {
+      if (readErr) return cb(readErr);
+      const current = raw === null ? null : historyRecord(key, raw);
+      if (raw !== null && !current) return cb(invalidResponse);
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        if (!guard.current()) return cb(staleMutation);
+        if (!current) return cb(null);
+        const decision = guard.prepareDelete!(JSON.stringify(current));
+        if (decision === 'superseded') return cb(null);
+        if (decision !== 'send' || !guard.current()) return cb(staleMutation);
+        this.request('DELETE', path, err => cb(err), '', undefined, etag ? { 'If-Match': etag } : undefined, undefined, true);
+      });
+    }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
   }
 
   cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void {

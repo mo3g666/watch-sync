@@ -7,6 +7,7 @@ import type { MirrorStore } from './mirror';
 import type { Outbox } from './outbox';
 import { isTimelineSuppressed } from './timelineGuard';
 import { connectionFingerprint } from './space';
+import { newIntentId } from './storage';
 import type { MirrorRecord, PluginConfig } from './types';
 
 export interface CaptureDeps {
@@ -25,7 +26,6 @@ interface Playback {
   profileId: string;
   space: string;
   since: number;
-  playerData: unknown;
   meta: PlayMeta | null;
 }
 
@@ -44,10 +44,23 @@ function describe(source: any, activity: any): PlayMeta | null {
   return meta && validTitle(meta.title) && meta.id ? meta : null;
 }
 
+function compatible(left: PlayMeta, right: PlayMeta): boolean {
+  return itemKey(left) === itemKey(right)
+    && (!left.hash || !right.hash || left.hash === right.hash)
+    && (!left.season || !right.season || left.season === right.season)
+    && (!left.episode || !right.episode || left.episode === right.episode);
+}
+
+function supplement(original: PlayMeta, next: PlayMeta): PlayMeta {
+  return { ...next, hash: original.hash || next.hash, season: original.season || next.season,
+    episode: original.episode || next.episode };
+}
+
 export class Capture {
   private session: Playback | null = null;
   private seen: string[] = [];
   private rejectReady = false;
+  private retired: PlayMeta | null = null;
   private started = false;
 
   constructor(private readonly deps: CaptureDeps) {}
@@ -57,6 +70,7 @@ export class Capture {
     this.started = true;
     this.subscribeTimeline();
     this.subscribePlayer();
+    this.hookPlay();
   }
 
   handlePlayerStart(data: any, ready = false): void {
@@ -71,8 +85,18 @@ export class Capture {
     if (!profileId || (this.session && (this.session.profileId !== profileId || this.session.space !== space))) return;
     const live = this.playerData();
     const source = data && typeof data.playdata === 'object' && data.playdata ? data.playdata : data;
-    const meta = describe(hasPlayData(source) ? source : live, this.activeAct());
-    this.session = { profileId, space, since: this.session ? this.session.since : Date.now(), playerData: live, meta };
+    let meta = describe(hasPlayData(source) ? source : live, this.activeAct());
+    if (ready) {
+      const current = this.session?.meta;
+      if (current) {
+        if (!meta || !compatible(current, meta)) return;
+        meta = supplement(current, meta);
+      } else if (this.retired) {
+        const liveMeta = hasPlayData(live) ? describe(live, this.activeAct()) : null;
+        if (!meta || compatible(this.retired, meta) || !liveMeta || !compatible(meta, liveMeta)) return;
+      }
+    }
+    this.session = { profileId, space, since: this.session ? this.session.since : Date.now(), meta };
     if (meta) this.markCompletedSeriesStarted(this.session, meta);
   }
 
@@ -96,7 +120,10 @@ export class Capture {
         updatedAt: Date.now(), device: this.deps.getDeviceId(), pending: true,
       };
       if (intent) {
-        const replacement = { stamp: intent.stamp, replacement: placeholder };
+        if (!intent.cleared && intent.previous) {
+          placeholder.replacedEpisode = { season: intent.previous.season, episode: intent.previous.episode };
+        }
+        const replacement = { stamp: intent.stamp, id: newIntentId(), previous: intent.previous, replacement: placeholder };
         this.deps.deletions.update(profileId, key, space, replacement);
         try { this.deps.deletions.replay({ profileId, key, space }, replacement, this.deps.outbox, mirror); }
         catch (error) {
@@ -123,8 +150,14 @@ export class Capture {
     if (meta && itemKey(meta) === key) this.invalidate();
   }
 
-  handlePlayerDestroy(): void {
-    this.invalidate();
+  handlePlayerDestroy(data?: any): void {
+    const active = this.session?.meta;
+    const source = data?.playdata || data;
+    const reported = hasPlayData(source) ? describe(source, {}) : null;
+    const hash = source?.timeline?.hash || source?.hash;
+    if (active && ((reported && !compatible(active, reported)) || (active.hash && hash && active.hash !== hash))) return;
+    if (active) this.retired = active;
+    this.session = null;
     if (this.deps.onPlayerDestroyed) this.deps.onPlayerDestroyed();
   }
 
@@ -143,9 +176,11 @@ export class Capture {
     const live = this.playerData();
     let meta = session.meta;
     // Some hosts supply the final hash in live playdata, rather than in start.
-    if ((live !== session.playerData || !meta || !meta.hash) && hasPlayData(live)) {
+    if ((!meta || !meta.hash || (meta.season > 0) !== (meta.episode > 0)) && hasPlayData(live)) {
       const discovered = describe(live, this.activeAct());
-      if (discovered && discovered.hash) meta = discovered;
+      if (discovered && discovered.hash && (!meta || compatible(meta, discovered))) {
+        meta = meta ? supplement(meta, discovered) : discovered;
+      }
     }
     if (!meta || meta.hash !== hash || ((meta.season > 0) !== (meta.episode > 0))) return;
     if ((road.season > 0 && Number(road.season) !== meta.season)
@@ -159,7 +194,7 @@ export class Capture {
       const mirror = this.deps.mirrorFor(profileId);
       const intent = this.deps.deletions.get(profileId, draft.key, space);
       if (intent) {
-        const replacement = { stamp: intent.stamp, replacement: mirrorRecord };
+        const replacement = { stamp: intent.stamp, id: newIntentId(), replacement: mirrorRecord };
         this.deps.deletions.update(profileId, draft.key, space, replacement);
         try { this.deps.deletions.replay({ profileId, key: draft.key, space }, replacement, this.deps.outbox, mirror); }
         catch (error) {
@@ -195,6 +230,17 @@ export class Capture {
       }
     } catch { /* The activity is supplementary metadata only. */ }
     return {};
+  }
+
+  private hookPlay(): void {
+    const player = typeof Lampa !== 'undefined' && Lampa && Lampa.Player;
+    if (!player || typeof player.play !== 'function') return;
+    const play = player.play;
+    const capture = this;
+    player.play = function (this: unknown, data: any) {
+      if (hasPlayData(data?.playdata || data)) capture.handlePlayerStart(data);
+      return play.apply(this, arguments);
+    };
   }
 
   private subscribeTimeline(): void {
@@ -242,7 +288,7 @@ export class Capture {
     if (listener && typeof listener.follow === 'function') {
       listener.follow('start', (event: any) => this.handlePlayerStart(playerPayload(event)));
       listener.follow('ready', (event: any) => this.handlePlayerStart(playerPayload(event), true));
-      listener.follow('destroy', () => this.handlePlayerDestroy());
+      listener.follow('destroy', (event: any) => this.handlePlayerDestroy(playerPayload(event)));
       return;
     }
     const appListener = Lampa.Listener;
@@ -250,7 +296,7 @@ export class Capture {
       appListener.follow('player', (event: any) => {
         if (!event || typeof event !== 'object') return;
         if (event.type === 'start' || event.type === 'ready') this.handlePlayerStart(event.data, event.type === 'ready');
-        else if (event.type === 'destroy') this.handlePlayerDestroy();
+        else if (event.type === 'destroy') this.handlePlayerDestroy(event.data);
       });
     }
   }

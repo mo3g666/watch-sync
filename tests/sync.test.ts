@@ -1002,7 +1002,7 @@ describe('SyncEngine', () => {
     expect(adapter.history.main.film?.time).toBe(200);
   });
 
-  it('keeps deletion occupancy across stop and ignores a late callback for a newer request', () => {
+  it('keeps deletion occupancy across stop and accepts the delayed success once', () => {
     const { engine, adapter, profiles, mirrorFor, deletions, space } = setup();
     profiles.load(() => {});
     adapter.seedRecord('main', record('film'));
@@ -1022,17 +1022,11 @@ describe('SyncEngine', () => {
     engine.start();
     expect(deleteSpy).toHaveBeenCalledTimes(1);
 
-    let finishSecond!: () => void;
-    deleteSpy.mockImplementationOnce((profileId, key, cb) => {
-      finishSecond = () => realDelete(profileId, key, cb);
-    });
     finishFirst();
-    expect(deleteSpy).toHaveBeenCalledTimes(2);
-    expect(typeof finishSecond).toBe('function');
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deletions.has('main', 'film', space)).toBe(false);
     lateFirst(null);
-    expect(deletions.has('main', 'film', space)).toBe(true);
-    expect(deleteSpy).toHaveBeenCalledTimes(2);
-    finishSecond();
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
     expect(deletions.has('main', 'film', space)).toBe(false);
   });
 
@@ -1281,7 +1275,6 @@ describe('SyncEngine', () => {
     expect(adapter.history.main.film).toMatchObject({ completed: true });
     recheck();
     expect(remove).not.toHaveBeenCalled();
-    engine.refresh(true);
     expect(adapter.history.main.film).toMatchObject({ completed: false, time: draft.time });
     expect(mirrorFor('main').get('film')).toMatchObject({ completed: false, time: draft.time, pending: false });
   });

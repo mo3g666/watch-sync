@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAdapter } from '../src/adapters';
 import { FirebaseAdapter } from '../src/adapters/firebase';
 import { LIMITS } from '../src/config';
+import { ProfileManager } from '../src/profiles';
+import { lampaStore } from '../src/storage';
+import { createHost } from './helpers/host';
 import type { httpJson, HttpRequestOptions } from '../src/http';
 import type { BackendId, BackendState, Callback, HttpError, RecordData, RecordDraft } from '../src/types';
 import { call, runAdapterContract, runAdapterErrorContract } from './helpers/adapterContract';
@@ -110,6 +113,33 @@ function makeFresh({ tree = {}, serverNow = 10000, indexed = true, echoTimestamp
 runAdapterContract('firebase', () => makeFresh().adapter);
 
 describe('Firebase REST adapter', () => {
+  it('does not overwrite the generation when renaming a recreated profile from a stale cache', async () => {
+    createHost();
+    const profiles = { main: { id: 'main', name: 'Old', avatar: 'a1', createdAt: 1 } };
+    const { adapter } = makeFresh({ tree: { profiles, meta: { default: 'main' } } });
+    const manager = new ProfileManager(adapter, lampaStore());
+    await call(cb => manager.load(cb));
+    profiles.main = { ...profiles.main, name: 'Restored', createdAt: 2 };
+    await expect(call<void>(cb => manager.rename('main', 'Stale', cb))).rejects.toMatchObject({ status: 409 });
+    expect(profiles.main).toMatchObject({ name: 'Restored', createdAt: 2 });
+  });
+  it('strips local flags and untrusted nested card fields from cloud DTOs', async () => {
+    const tree = { history: { main: { tmdb_1: {
+      ...draft, updatedAt: 123, started: true, pending: true,
+      card: { id: 1, source: 'tmdb', title: 'A', poster_path: { broken: true }, privateField: 42 },
+    } } } };
+    const { adapter } = makeFresh({ tree });
+    const [row] = await call<RecordData[]>(cb => adapter.listHistory('main', 50, cb));
+    expect(row).not.toHaveProperty('started');
+    expect(row).not.toHaveProperty('pending');
+    expect(row.card).toEqual({ id: 1, source: 'tmdb', title: 'A' });
+  });
+
+  it.each([{ season: '3' }, { episode: -1 }, { hash: {} }, { source: [] }])('rejects malformed record field %j', async fields => {
+    const tree = { history: { main: { tmdb_1: { ...draft, updatedAt: 123, ...fields } } } };
+    const { adapter } = makeFresh({ tree });
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).rejects.toMatchObject({ status: 0 });
+  });
   it('creates a Firebase adapter with the main initial profile', () => {
     const adapter = createAdapter('firebase', config);
     expect(adapter).toBeInstanceOf(FirebaseAdapter);
@@ -291,5 +321,35 @@ describe('Firebase REST adapter', () => {
     finish();
     await cleaning;
     expect(await call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).toMatchObject([{ time: 200 }]);
+  });
+
+  it.each(['changed', 'no ETag', 'restored profile', 'unchanged'])('uses conditional cleanup for %s', async mode => {
+    const now = LIMITS.COMPLETED_RETENTION_MS + 100;
+    const original = { ...draft, completed: true, updatedAt: 99 };
+    const branch = { [draft.key]: original };
+    const tree = { profiles: {}, history: { main: branch } };
+    const { http, requests } = makeFresh({ serverNow: now, tree });
+    const tag = JSON.stringify(original);
+    let response: number | undefined;
+    const adapter = new FirebaseAdapter(config, (opts, cb) => {
+      const path = new URL(opts.url).pathname;
+      if (opts.method === 'GET' && path.endsWith('/' + draft.key + '.json')) {
+        expect(opts.headers?.['X-Firebase-ETag']).toBe('true');
+        http({ ...opts, onEtag: mode === 'no ETag' ? undefined : opts.onEtag }, cb);
+      } else if (opts.method === 'DELETE') {
+        expect(opts.headers?.['If-Match']).toBe(tag);
+        if (mode === 'changed') branch[draft.key] = { ...draft, completed: false, time: 350, updatedAt: now };
+        http(opts, (err, data) => { response = err?.status; cb(err, data as never); });
+      } else if (mode === 'restored profile' && path.endsWith('/profiles/main.json')) {
+        cb(null, { id: 'main', name: 'Restored', avatar: 'a1', createdAt: 2 } as never);
+      } else http(opts, cb);
+    }, () => now);
+    await call<void>(cb => adapter.cleanup(mode === 'restored profile' ? [] : ['main'], cb));
+    expect(requests.filter(opts => opts.method === 'DELETE')).toHaveLength(mode === 'changed' || mode === 'unchanged' ? 1 : 0);
+    if (mode === 'changed') {
+      expect(response).toBe(412);
+      expect(branch[draft.key].time).toBe(350);
+    } else if (mode === 'unchanged') expect(branch[draft.key]).toBeUndefined();
+    else expect(branch[draft.key]).toEqual(original);
   });
 });

@@ -1,12 +1,15 @@
 import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
-import { isValidRecord } from '../metadata';
-import type { AdapterConfig, BackendState, Callback, CleanupGate, CompactCard, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
+import { normalizeCloudRecord } from '../metadata';
+import type { AdapterConfig, BackendState, Callback, CleanupGate, CompactCard, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 interface PocketBaseList<T> {
   items: T[];
-  totalPages?: number;
+  page: number;
+  perPage: number;
+  totalItems: number;
+  totalPages: number;
 }
 
 interface PocketBaseProfile {
@@ -65,6 +68,7 @@ const SETTINGS_ID = 'lwssyncsettings';
 const PROFILE_PAGE_SIZE = 200;
 const HISTORY_PAGE_SIZE = 500;
 const invalidResponse = { status: 0, message: 'Invalid PocketBase response' };
+const staleMutation = { status: 409, message: 'Stale PocketBase mutation' };
 
 function encodeSegment(value: string): string | null {
   try {
@@ -74,10 +78,23 @@ function encodeSegment(value: string): string | null {
   }
 }
 
-function hasItems<T>(list: PocketBaseList<T> | null | undefined): list is PocketBaseList<T> {
+function validPage<T>(list: PocketBaseList<T> | null | undefined, page: number, size: number, total?: number): list is PocketBaseList<T> {
   return !!list && typeof list === 'object' && !Array.isArray(list) && Array.isArray(list.items)
-    && (list.totalPages === undefined || (typeof list.totalPages === 'number'
-      && isFinite(list.totalPages) && list.totalPages >= 0 && list.totalPages % 1 === 0));
+    && list.page === page && list.perPage === size && typeof list.totalItems === 'number'
+    && isFinite(list.totalItems) && list.totalItems >= 0 && list.totalItems % 1 === 0
+    && (total === undefined || total === list.totalItems)
+    && list.totalPages === Math.ceil(list.totalItems / size) && page <= Math.max(1, list.totalPages)
+    && list.items.length === Math.min(size, list.totalItems - (page - 1) * size);
+}
+
+function pocketDate(value: unknown): number {
+  if (typeof value !== 'string') return NaN;
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+  if (!match) return NaN;
+  const date = new Date(0);
+  date.setUTCFullYear(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  date.setUTCHours(Number(match[4]), Number(match[5]), Number(match[6]), Number(((match[7] || '') + '000').slice(0, 3)));
+  return date.toISOString().slice(0, 19) === value.slice(0, 10) + 'T' + value.slice(11, 19) ? date.getTime() : NaN;
 }
 
 function validId(id: unknown): id is string {
@@ -105,12 +122,12 @@ function profileFromRecord(record: PocketBaseProfile): Profile {
     id: record.id,
     name: record.name,
     avatar: record.avatar,
-    createdAt: Date.parse(record.created) || 0,
+    createdAt: pocketDate(record.created),
   };
 }
 
-function historyFromRecord(record: PocketBaseHistory): RecordData {
-  return {
+function historyFromRecord(record: PocketBaseHistory): RecordData | null {
+  return normalizeCloudRecord({
     key: record.content_key,
     id: record.content_id,
     title: record.title,
@@ -125,9 +142,19 @@ function historyFromRecord(record: PocketBaseHistory): RecordData {
     hash: record.hash,
     component: record.component,
     card: record.card,
-    updatedAt: typeof record.updated === 'string' ? Date.parse(record.updated) : 0,
+    updatedAt: pocketDate(record.updated),
     device: record.device,
-  };
+  });
+}
+
+function uniqueHistory(items: PocketBaseHistory[], ids: Record<string, boolean>, keys: Record<string, boolean>, profileId?: string): boolean {
+  return items.every(item => {
+    if (!validHistory(item, profileId) || !historyFromRecord(item)) return false;
+    const key = JSON.stringify([item.profile, item.content_key]);
+    if (ids[item.id] || keys[key]) return false;
+    ids[item.id] = keys[key] = true;
+    return true;
+  });
 }
 
 function escapeFilterValue(value: string): string {
@@ -163,6 +190,8 @@ function historyPayload(profileId: string, key: string, record: RecordDraft): Po
 
 export class PocketBaseAdapter implements StorageAdapter {
   readonly initialProfileId = 'lwsdefault00001';
+  readonly guardedHistory = true;
+  readonly emptyHistoryAuthoritative = false;
   private readonly base: string;
   private readonly key: string;
 
@@ -171,36 +200,37 @@ export class PocketBaseAdapter implements StorageAdapter {
     this.key = config.key;
   }
 
-  private request<T>(method: HttpRequestOptions['method'], path: string, cb: Callback<T>, data?: unknown): void {
+  private request<T>(method: HttpRequestOptions['method'], path: string, cb: Callback<T>, data?: unknown, finalHistoryMutation?: boolean): void {
     const opts: HttpRequestOptions = {
       method,
       url: this.base + '/api/collections/' + path,
       headers: { 'X-Sync-Key': this.key },
     };
     if (data !== undefined) opts.data = data;
+    if (finalHistoryMutation) opts.finalHistoryMutation = true;
     this.http<T>(opts, cb);
   }
 
   getState(cb: Callback<BackendState>): void {
     const profiles: Profile[] = [];
     const seen: Record<string, boolean> = Object.create(null);
+    let total: number | undefined;
     const loadPage = (page: number): void => {
       const path = 'sync_profiles/records?perPage=' + PROFILE_PAGE_SIZE + '&sort=created&page=' + page;
       this.request<PocketBaseList<PocketBaseProfile>>('GET', path, (err, list) => {
         if (err) return cb(err);
-        if (!hasItems(list) || list.items.length > PROFILE_PAGE_SIZE) return cb(invalidResponse);
+        if (!validPage(list, page, PROFILE_PAGE_SIZE, total)) return cb(invalidResponse);
+        total = list.totalItems;
         const items = list.items;
         for (let i = 0; i < items.length; i += 1) {
           const item = items[i];
           if (!item || typeof item !== 'object' || Array.isArray(item) || !validId(item.id) || seen[item.id]
             || typeof item.name !== 'string' || typeof item.avatar !== 'string'
-            || typeof item.created !== 'string' || !isFinite(Date.parse(item.created))) return cb(invalidResponse);
+            || !isFinite(pocketDate(item.created))) return cb(invalidResponse);
           seen[item.id] = true;
           profiles.push(profileFromRecord(item));
         }
-        if (list.totalPages !== undefined && list.totalPages > page && items.length !== PROFILE_PAGE_SIZE) return cb(invalidResponse);
-        const lastPage = list.totalPages === undefined ? items.length < PROFILE_PAGE_SIZE : page >= list.totalPages;
-        if (!lastPage) {
+        if (page < list.totalPages) {
           loadPage(page + 1);
           return;
         }
@@ -211,6 +241,7 @@ export class PocketBaseAdapter implements StorageAdapter {
           const value = settings.default_profile;
           if (value != null && value !== '' && !validId(value)) return cb(invalidResponse);
           const defaultProfileId = value || null;
+          if (defaultProfileId && profiles.length === 0) return cb(invalidResponse);
           cb(null, { profiles, defaultProfileId });
         });
       });
@@ -242,6 +273,20 @@ export class PocketBaseAdapter implements StorageAdapter {
         name: profile.name,
         avatar: profile.avatar,
       });
+    });
+  }
+
+  createInitialProfile(profile: Profile, cb: Callback<void>): void {
+    this.request('POST', 'sync_profiles/records', err => cb(err?.status === 400 ? null : err), {
+      id: profile.id, name: profile.name, avatar: profile.avatar,
+    });
+  }
+
+  renameProfile(profile: Profile, cb: Callback<void>): void {
+    const guard = { createdAt: profile.createdAt, current: () => true, applied: () => {} };
+    this.checkProfile(profile.id, guard, err => {
+      if (err) return cb(err);
+      this.request('PATCH', 'sync_profiles/records/' + profile.id, patchErr => cb(patchErr), { name: profile.name });
     });
   }
 
@@ -283,21 +328,22 @@ export class PocketBaseAdapter implements StorageAdapter {
     const path = 'sync_history/records?filter=' + filter + '&sort=-updated&perPage=' + limit;
     this.request<PocketBaseList<PocketBaseHistory>>('GET', path, (err, list) => {
       if (err) return cb(err);
-      if (!hasItems(list) || list.items.length > limit || list.items.some(item => !validHistory(item, profileId))) return cb(invalidResponse);
-      const records = list.items.map(historyFromRecord).sort((a, b) => b.updatedAt - a.updatedAt);
-      if (records.some(record => !isValidRecord(record))) return cb(invalidResponse);
+      if (!validPage(list, 1, limit) || !uniqueHistory(list.items, Object.create(null), Object.create(null), profileId)) return cb(invalidResponse);
+      const records = list.items.map(item => historyFromRecord(item)!).sort((a, b) => b.updatedAt - a.updatedAt);
       cb(null, records);
     });
   }
 
-  private patchHistory(recordId: string, payload: PocketBaseHistoryPayload, cb: Callback<RecordData>): void {
+  private patchHistory(recordId: string, payload: PocketBaseHistoryPayload, cb: Callback<RecordData>, guard?: HistoryMutation): void {
+    if (guard && !guard.current()) return cb(staleMutation);
     this.request<PocketBaseHistory>('PATCH', 'sync_history/records/' + encodeSegment(recordId), (err, saved) => {
       if (err) return cb(err);
+      if (guard) guard.applied();
       if (!validHistory(saved, payload.profile, payload.content_key) || saved.id !== recordId) return cb(invalidResponse);
       const record = historyFromRecord(saved);
-      if (!isValidRecord(record)) return cb(invalidResponse);
+      if (!record) return cb(invalidResponse);
       cb(null, record);
-    }, payload);
+    }, payload, !!guard);
   }
 
   private findHistory(profileId: string, key: string, cb: Callback<PocketBaseHistory | null>): void {
@@ -309,47 +355,81 @@ export class PocketBaseAdapter implements StorageAdapter {
     const findPath = 'sync_history/records?filter=' + filter + '&perPage=1';
     this.request<PocketBaseList<PocketBaseHistory>>('GET', findPath, (err, list) => {
       if (err) return cb(err);
-      if (!hasItems(list) || list.items.length > 1 || (list.totalPages || 0) > 1) return cb(invalidResponse);
+      if (!validPage(list, 1, 1) || list.totalItems > 1) return cb(invalidResponse);
       if (list.items.length === 0) return cb(null, null);
       const item = list.items[0];
-      if (!validHistory(item, profileId, key)) return cb(invalidResponse);
+      if (!validHistory(item, profileId, key) || !historyFromRecord(item)) return cb(invalidResponse);
       cb(null, item);
     });
   }
 
-  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>): void {
-    const payload = historyPayload(profileId, key, record);
-    this.findHistory(profileId, key, (err, existing) => {
+  private checkProfile(profileId: string, guard: HistoryMutation | undefined, cb: Callback<void>): void {
+    if (!guard) return cb(null);
+    if (!guard.current() || !validId(profileId)) return cb(staleMutation);
+    this.request<PocketBaseProfile>('GET', 'sync_profiles/records/' + profileId, (err, row) => {
       if (err) return cb(err);
-      if (existing) {
-        this.patchHistory(existing.id, payload, cb);
-        return;
-      }
-      this.request<PocketBaseHistory>('POST', 'sync_history/records', (postErr, saved) => {
-        if (!postErr) {
-          if (!validHistory(saved, profileId, key)) return cb(invalidResponse);
-          const parsed = historyFromRecord(saved);
-          if (!isValidRecord(parsed)) return cb(invalidResponse);
-          cb(null, parsed);
-          return;
-        }
-        if (postErr.status !== 400) return cb(postErr);
-        this.findHistory(profileId, key, (retryErr, raced) => {
-          if (retryErr) return cb(retryErr);
-          if (!raced) return cb(postErr);
-          this.patchHistory(raced.id, payload, cb);
-        });
-      }, payload);
+      if (!guard.current() || row?.id !== profileId || pocketDate(row.created) !== guard.createdAt) return cb(staleMutation);
+      cb(null);
     });
   }
 
-  deleteRecord(profileId: string, key: string, cb: Callback<void>): void {
+  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void {
+    const payload = historyPayload(profileId, key, record);
+    if (guard && !guard.current()) return cb(staleMutation);
     this.findHistory(profileId, key, (err, existing) => {
       if (err) return cb(err);
-      if (!existing) return cb(null);
-      this.request<unknown>('DELETE', 'sync_history/records/' + encodeSegment(existing.id), deleteErr => {
-        if (deleteErr && deleteErr.status === 404) return cb(null);
-        cb(deleteErr);
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        if (existing) return this.patchHistory(existing.id, payload, cb, guard);
+        if (guard && !guard.current()) return cb(staleMutation);
+        this.request<PocketBaseHistory>('POST', 'sync_history/records', (postErr, saved) => {
+          if (!postErr) {
+            if (guard) guard.applied();
+            if (!validHistory(saved, profileId, key)) return cb(invalidResponse);
+            const parsed = historyFromRecord(saved);
+            if (!parsed) return cb(invalidResponse);
+            return cb(null, parsed);
+          }
+          if (postErr.status !== 400) return cb(postErr);
+          if (guard && !guard.current()) return cb(staleMutation);
+          this.findHistory(profileId, key, (retryErr, raced) => {
+            if (retryErr) return cb(retryErr);
+            if (!raced) return cb(postErr);
+            this.checkProfile(profileId, guard, checkErr => {
+              if (checkErr) return cb(checkErr);
+              this.patchHistory(raced.id, payload, cb, guard);
+            });
+          });
+        }, payload, !!guard);
+      });
+    });
+  }
+
+  deleteRecord(profileId: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void {
+    if (guard && !guard.current()) return cb(staleMutation);
+    this.findHistory(profileId, key, (err, existing) => {
+      if (err) return cb(err);
+      // List rules may mask an existing record with an empty 200 page.
+      if (!existing) return cb(guard ? invalidResponse : null);
+      const path = 'sync_history/records/' + encodeSegment(existing.id);
+      const remove = (): void => this.request<unknown>('DELETE', path, deleteErr => {
+        cb(!guard && deleteErr?.status === 404 ? null : deleteErr);
+      }, undefined, !!guard);
+      if (!guard) return remove();
+      this.checkProfile(profileId, guard, profileErr => {
+        if (profileErr) return cb(profileErr);
+        if (!guard.current()) return cb(staleMutation);
+        this.request<PocketBaseHistory>('GET', path, (readErr, fresh) => {
+          if (readErr) return cb(readErr);
+          if (!guard.current()) return cb(staleMutation);
+          if (!validHistory(fresh, profileId, key) || fresh.id !== existing.id) return cb(invalidResponse);
+          const current = historyFromRecord(fresh);
+          if (!current) return cb(invalidResponse);
+          const decision = guard.prepareDelete!(JSON.stringify([fresh.id, fresh.updated, current]));
+          if (decision === 'superseded') return cb(null);
+          if (decision !== 'send' || !guard.current()) return cb(staleMutation);
+          remove();
+        });
       });
     });
   }
@@ -357,29 +437,30 @@ export class PocketBaseAdapter implements StorageAdapter {
   cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void {
     const cutoff = this.now() - LIMITS.COMPLETED_RETENTION_MS;
     const toDelete: PocketBaseHistory[] = [];
+    const ids: Record<string, boolean> = Object.create(null);
+    const keys: Record<string, boolean> = Object.create(null);
+    let total: number | undefined;
     const guard: CleanupGate = gate || ((_candidate, run, done) => run(() => true, done));
     const loadPage = (page: number): void => {
       const path = 'sync_history/records?perPage=' + HISTORY_PAGE_SIZE + '&page=' + page;
       this.request<PocketBaseList<PocketBaseHistory>>('GET', path, (err, list) => {
         if (err) return cb(err);
-        if (!hasItems(list) || list.items.length > HISTORY_PAGE_SIZE
-          || list.items.some(item => !validHistory(item) || !isValidRecord(historyFromRecord(item)))) return cb(invalidResponse);
+        if (!validPage(list, page, HISTORY_PAGE_SIZE, total) || !uniqueHistory(list.items, ids, keys)) return cb(invalidResponse);
+        total = list.totalItems;
         const items = list.items;
         items.forEach(item => {
           const orphan = validProfileIds.indexOf(item.profile) === -1;
-          const expired = item.completed === true && Date.parse(item.updated) < cutoff;
+          const expired = item.completed === true && pocketDate(item.updated) < cutoff;
           if (orphan || expired) toDelete.push(item);
         });
-        if (list.totalPages !== undefined && list.totalPages > page && items.length !== HISTORY_PAGE_SIZE) return cb(invalidResponse);
-        const lastPage = list.totalPages === undefined ? items.length < HISTORY_PAGE_SIZE : page >= list.totalPages;
-        if (!lastPage) {
+        if (page < list.totalPages) {
           loadPage(page + 1);
           return;
         }
         inOrder(toDelete, (item, next) => {
           const { profile: profileId, content_key: key } = item;
           const orphan = validProfileIds.indexOf(profileId) === -1;
-          const snapshot = historyFromRecord(item);
+          const snapshot = historyFromRecord(item)!;
           guard({ profileId, key, updatedAt: snapshot.updatedAt, orphan }, (safe, done) => {
             const path = 'sync_history/records/' + encodeSegment(item.id);
             const removeIfUnchanged = (): void => {
@@ -387,7 +468,7 @@ export class PocketBaseAdapter implements StorageAdapter {
                 if (readErr) return done(readErr.status === 404 ? null : readErr);
                 if (!validHistory(fresh, profileId, key) || fresh.id !== item.id) return done(invalidResponse);
                 const current = historyFromRecord(fresh);
-                if (!isValidRecord(current)) return done(invalidResponse);
+                if (!current) return done(invalidResponse);
                 if (!safe() || fresh.updated !== item.updated || JSON.stringify(current) !== JSON.stringify(snapshot)) return done(null);
                 this.request('DELETE', path, deleteErr => done(deleteErr?.status === 404 ? null : deleteErr));
               });

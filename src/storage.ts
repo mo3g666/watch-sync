@@ -20,3 +20,9 @@ export function readMap<T>(store: KeyValueStore, key: string): Record<string, T>
     ? value as Record<string, T>
     : {};
 }
+
+let intentSequence = 0;
+export function newIntentId(): string {
+  return Date.now().toString(36) + '-' + (++intentSequence).toString(36)
+    + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+}

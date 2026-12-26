@@ -325,17 +325,28 @@ describe('capture', () => {
     expect(queued).toEqual([{ profileId: 'p1', key: 'tmdb_456' }]);
   });
 
-  it('refreshes metadata on ready after start', () => {
+  it('allows ready to fill the hash of the same title after start', () => {
     capture.start();
-    host.emitPlayer('start', firstPlay);
+    host.emitPlayer('start', { card: firstPlay.card });
     host.emitPlayer('ready', {
-      card: { id: 456, title: 'Second', source: 'tmdb' },
+      card: firstPlay.card,
       timeline: { hash: 'h2' },
     });
     host.emitTimelineUpdate('h2', { time: 200, duration: 1000, updated: 2 });
 
-    expect(outbox.get('p1', 'tmdb_456')?.title).toBe('Second');
-    expect(outbox.get('p1', 'tmdb_456')?.time).toBe(200);
+    expect(outbox.get('p1', 'tmdb_123')).toMatchObject({ hash: 'h2', time: 200 });
+  });
+
+  it('accepts a distinct ready-only session after destroy, but not late ready for the retired one', () => {
+    capture.start();
+    host.emitPlayer('ready', firstPlay);
+    host.emitPlayer('destroy', firstPlay);
+    host.emitPlayer('ready', firstPlay);
+    host.emitTimelineUpdate('h1', { time: 120, duration: 1000 });
+    expect(outbox.get('p1', 'tmdb_123')).toBeNull();
+    host.emitPlayer('ready', { card: { id: 456, title: 'Second' }, timeline: { hash: 'h2' } });
+    host.emitTimelineUpdate('h2', { time: 210, duration: 1000 });
+    expect(outbox.get('p1', 'tmdb_456')).toMatchObject({ time: 210 });
   });
 
   it('falls back to Lampa.Listener player channel when Player.listener is missing', () => {
@@ -427,6 +438,7 @@ describe('capture', () => {
     });
     expect(() => host.emitTimelineUpdate('h1', { time: 100, duration: 1000 })).not.toThrow();
     expect(deletions.has('p1', 'tmdb_123', space)).toBe(true);
+    expect(deletions.get('p1', 'tmdb_123', space)?.replacement).toMatchObject({ key: 'tmdb_123', hash: 'h1', time: 100 });
   });
 
   it('subscribes only once when start is called twice', () => {
