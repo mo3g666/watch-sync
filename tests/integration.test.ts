@@ -1026,6 +1026,27 @@ describe('plugin bundle integration', () => {
     expect(host.ajaxCalls.filter(call => call.type === 'DELETE')).toEqual([]);
   });
 
+  it('keeps the row mounted while the action menu is open, then removes it after close', () => {
+    const host = setup(false);
+    const db = { main: { ...film } };
+    host.onAjax = filmDatabase({ main }, db);
+    host.emitApp({ type: 'ready' });
+    const card = currentCard(host);
+    let opened = true;
+    (host.Lampa.Select as any).opened = () => opened;
+
+    removeCard(host, card);
+
+    expect(db.main).toBeUndefined();
+    expect(host.domHas('.lwsync-row')).toBe(true);
+    expect(host.interactionLines).toHaveLength(1);
+
+    opened = false;
+    vi.advanceTimersByTime(50);
+
+    expect(host.domHas('.lwsync-row')).toBe(false);
+  });
+
   it('accepts a card whose source was rewritten by the Lampa card menu', () => {
     const host = setup(false);
     const db = { main: { ...film, source: 'cub' } };

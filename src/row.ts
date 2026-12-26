@@ -52,10 +52,17 @@ export class ContinueRow {
   private forceRefresh = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempts = 0;
+  private pendingRefresh: { force: boolean } | null = null;
+  private menuTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: RowDeps) {}
 
   refresh(force?: boolean): void {
+    if (this.menuOpen()) {
+      this.pendingRefresh = { force: !!force || !!(this.pendingRefresh && this.pendingRefresh.force) };
+      this.scheduleMenuFlush();
+      return;
+    }
     if (!this.hasApi() || !this.deps.getShowRow()) {
       this.remove();
       return;
@@ -133,7 +140,8 @@ export class ContinueRow {
         const controller = typeof Lampa !== 'undefined' && Lampa.Controller
           && typeof Lampa.Controller.enabled === 'function'
           ? Lampa.Controller.enabled() : null;
-        if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
+        if (wasFocused && typeof line.toggle === 'function') line.toggle();
+        else if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
         else if (comp.scroll && typeof comp.scroll.update === 'function') comp.scroll.update(html);
       } catch (e) {
         // Focus restoration must not prevent the refreshed row from rendering.
@@ -182,8 +190,57 @@ export class ContinueRow {
   }
 
   remove(): void {
+    const line = this.currentLine;
+    const comp = this.comp;
+    const focused = !!line && !!comp && comp.items[comp.active] === line;
     this.clearRetry();
+    this.clearMenuFlush();
     this.detach();
+    if (focused) this.restoreContentController(line);
+  }
+
+  private menuOpen(): boolean {
+    try {
+      return !!(typeof Lampa !== 'undefined' && Lampa && Lampa.Select
+        && typeof Lampa.Select.opened === 'function' && Lampa.Select.opened());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private scheduleMenuFlush(): void {
+    if (this.menuTimer !== null || typeof setTimeout !== 'function') return;
+    const timer = setTimeout(() => {
+      if (this.menuTimer !== timer) return;
+      this.menuTimer = null;
+      if (this.menuOpen()) {
+        this.scheduleMenuFlush();
+        return;
+      }
+      const pending = this.pendingRefresh;
+      this.pendingRefresh = null;
+      if (pending) this.refresh(pending.force);
+    }, 50);
+    this.menuTimer = timer;
+  }
+
+  private clearMenuFlush(): void {
+    if (this.menuTimer !== null && typeof clearTimeout === 'function') clearTimeout(this.menuTimer);
+    this.menuTimer = null;
+    this.pendingRefresh = null;
+  }
+
+  private restoreContentController(line: LineLike): void {
+    try {
+      if (typeof Lampa === 'undefined' || !Lampa || !Lampa.Controller) return;
+      const current = typeof Lampa.Controller.enabled === 'function' ? Lampa.Controller.enabled() : null;
+      if (current && current.controller && current.controller.link === line
+        && typeof Lampa.Controller.toggle === 'function') {
+        Lampa.Controller.toggle('content');
+      }
+    } catch (e) {
+      // Restoring the main controller must not break row cleanup.
+    }
   }
 
   private scheduleRetry(): void {

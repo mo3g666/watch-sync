@@ -357,6 +357,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
       this.renderCalls++;
       return this.element;
     }
+    toggle(): void {}
     destroy(): void { this.element.remove(); }
   }
 

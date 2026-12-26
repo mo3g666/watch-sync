@@ -317,6 +317,53 @@ describe('ContinueRow', () => {
     expect(mainComp().active).toBe(1);
   });
 
+  it('defers rebuilding while the Lampa action menu is open and flushes after close', () => {
+    records = [rec('first')];
+    row.refresh();
+    const previous = host.interactionLines[0];
+    let opened = true;
+    (host.Lampa.Select as any).opened = () => opened;
+
+    records = [rec('second')];
+    row.refresh();
+
+    expect(host.interactionLines).toHaveLength(1);
+    expect(mainComp().items[0]).toBe(previous);
+
+    opened = false;
+    vi.advanceTimersByTime(50);
+
+    expect(host.interactionLines).toHaveLength(2);
+    const rebuilt = host.interactionLines[1];
+    expect(mainComp().items[0]).toBe(rebuilt);
+    expect((rebuilt.opts.results as any[]).map(item => item.lwsync.key)).toEqual(['second']);
+  });
+
+  it('hands the active row controller to the rebuilt line while focused', () => {
+    records = [rec('first', { updatedAt: 500 })];
+    row.refresh();
+    const firstLine = host.interactionLines[0];
+    const toggled: any[] = [];
+    (host.Lampa as any).Controller = {
+      enabled: () => ({ name: 'items_line', controller: { link: firstLine } }),
+      toggle: vi.fn(),
+    };
+    mainComp().active = 0;
+
+    const proto = Object.getPrototypeOf(firstLine);
+    const originalToggle = proto.toggle;
+    proto.toggle = function (this: any) { toggled.push(this); };
+    try {
+      records = [rec('second', { updatedAt: 600 })];
+      row.refresh();
+    } finally {
+      proto.toggle = originalToggle;
+    }
+
+    const rebuilt = host.interactionLines[1];
+    expect(toggled).toEqual([rebuilt]);
+  });
+
   it('rebuilds immediately while focused when a displayed card is removed', () => {
     const first = rec('first', { updatedAt: 500 });
     const second = rec('second', { updatedAt: 600 });
