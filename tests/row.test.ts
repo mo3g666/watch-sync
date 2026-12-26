@@ -98,6 +98,31 @@ describe('ContinueRow', () => {
     expect(host.layerVisibleCalls[0].html.nodes[0]).toBe(host.$('.lwsync-row').nodes[0]);
   });
 
+  it('focuses and scrolls to the row on the first insert into a freshly opened main', () => {
+    records = [rec('first')];
+    const update = vi.fn();
+    mainComp().scroll = { update };
+
+    row.refresh();
+
+    expect(mainComp().active).toBe(0);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].nodes[0]).toBe(host.$('.lwsync-row').nodes[0]);
+  });
+
+  it('keeps focus on the active row when the row is inserted while another row is focused', () => {
+    records = [rec('first')];
+    mainComp().items.push({ toggle: vi.fn() }, { toggle: vi.fn() });
+    mainComp().active = 1;
+    const update = vi.fn();
+    mainComp().scroll = { update };
+
+    row.refresh();
+
+    expect(mainComp().active).toBe(2);
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('keeps the existing line when refreshed with unchanged records', () => {
     records = [rec('first')];
     row.refresh();
@@ -133,7 +158,7 @@ describe('ContinueRow', () => {
     expect(host.$('.lwsync-row').length).toBe(1);
     expect(mainComp().items[0]).toBe(line);
     expect(mainComp().items).toHaveLength(1);
-    expect(mainComp().active).toBe(1);
+    expect(mainComp().active).toBe(0);
     expect(host.$('.items-line').length).toBe(2);
     expect(host.$('.items-line').nodes[0].classes.has('lwsync-row')).toBe(true);
     expect(line.renderCalls).toBe(1);
@@ -154,7 +179,7 @@ describe('ContinueRow', () => {
     const comp = mainComp();
     const line = host.interactionLines[0];
     expect(comp.items).toEqual([line]);
-    expect(comp.active).toBe(1);
+    expect(comp.active).toBe(0);
     expect(host.$('.lwsync-row').length).toBe(1);
     expect(host.$('.card').length).toBe(1);
 
@@ -347,7 +372,7 @@ describe('ContinueRow', () => {
     const oldComp = mainComp();
     const line = host.interactionLines[0];
     expect(oldComp.items).toEqual([line]);
-    expect(oldComp.active).toBe(1);
+    expect(oldComp.active).toBe(0);
 
     host.Lampa.Activity.active = () => ({ component: 'full', activity: {} });
     row.refresh();

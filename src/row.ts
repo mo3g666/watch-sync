@@ -73,6 +73,7 @@ export class ContinueRow {
       this.deferred = true;
       return;
     }
+    const initialFocus = !mounted && comp.active === 0;
 
     this.detach();
 
@@ -94,13 +95,14 @@ export class ContinueRow {
     this.insert(html, context.render);
 
     comp.items.unshift(line);
-    if (wasFocused) {
+    if (wasFocused || initialFocus) {
       comp.active = 0;
       try {
         const controller = typeof Lampa !== 'undefined' && Lampa.Controller
           && typeof Lampa.Controller.enabled === 'function'
           ? Lampa.Controller.enabled() : null;
         if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
+        else if (comp.scroll && typeof comp.scroll.update === 'function') comp.scroll.update(html);
       } catch (e) {
         // Focus restoration must not prevent the refreshed row from rendering.
       }
