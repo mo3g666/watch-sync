@@ -1,5 +1,6 @@
 import { buildContinueItems, toCardData } from './rowModel';
 import { t } from './i18n';
+import { newIntentId } from './storage';
 import type { MirrorRecord } from './types';
 
 export function rowTitle(): string {
@@ -8,9 +9,17 @@ export function rowTitle(): string {
 
 export interface RowDeps {
   getRecords: () => MirrorRecord[];
+  getProfileId?: () => string;
+  getSpace?: () => string;
   getShowRow: () => boolean;
   onLaunch: (record: MirrorRecord) => void;
   onSelectError?: (msg: string) => void;
+}
+
+export interface RowCardAction {
+  key: string;
+  profileId: string;
+  space: string;
 }
 
 interface MainContext {
@@ -33,15 +42,27 @@ export class ContinueRow {
   readonly markerClass = 'lwsync-row';
   private currentLine: LineLike | null = null;
   private currentItems = '';
+  private currentKeys: string[] = [];
+  private cards: Record<string, { id: unknown; source: unknown; action: RowCardAction }> = Object.create(null);
+  private node: unknown = null;
+  private currentContext = '';
+  private mount = 0;
   private comp: any = null;
   private deferred = false;
   private forceRefresh = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryAttempts = 0;
+  private pendingRefresh: { force: boolean } | null = null;
+  private menuTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: RowDeps) {}
 
   refresh(force?: boolean): void {
+    if (this.menuOpen()) {
+      this.pendingRefresh = { force: !!force || !!(this.pendingRefresh && this.pendingRefresh.force) };
+      this.scheduleMenuFlush();
+      return;
+    }
     if (!this.hasApi() || !this.deps.getShowRow()) {
       this.remove();
       return;
@@ -60,47 +81,76 @@ export class ContinueRow {
     }
     this.clearRetry();
     const comp = context.comp;
+    const profileId = this.deps.getProfileId ? this.deps.getProfileId() : '';
+    const space = this.deps.getSpace ? this.deps.getSpace() : '';
+    const contextKey = JSON.stringify([space, profileId]);
     const itemsKey = JSON.stringify(items);
     const mounted = this.currentLine && comp === this.comp && comp.items.indexOf(this.currentLine) !== -1
       && context.render.find('.' + this.markerClass).length > 0;
-    if (mounted && this.currentItems === itemsKey) {
+    const forceRebuild = !!force || this.forceRefresh || contextKey !== this.currentContext;
+    if (mounted && !forceRebuild && this.currentItems === itemsKey) {
       this.deferred = false;
       return;
     }
-    const forceRebuild = !!force || this.forceRefresh;
+    const itemKeys = items.map(item => String(item.key));
     const wasFocused = !!mounted && comp.items[comp.active] === this.currentLine;
-    if (mounted && !forceRebuild && wasFocused) {
+    const lostKey = this.currentKeys.some(key => itemKeys.indexOf(key) === -1);
+    if (mounted && !forceRebuild && wasFocused && !lostKey) {
       this.deferred = true;
       return;
     }
+    const initialFocus = !mounted && comp.active === 0;
 
     this.detach();
 
+    const generation = ++this.mount;
+    const registry = this.cards;
+    const cards = items.map(record => {
+      const data = toCardData(record);
+      data.lwsyncProfileId = profileId;
+      data.lwsyncSpace = space;
+      data.lwsyncMount = generation;
+      const token = newIntentId();
+      data.lwsyncCardToken = token;
+      registry[token] = { id: data.id, source: data.source, action: { key: record.key, profileId, space } };
+      return data;
+    });
     const line = new Lampa.InteractionLine({
       title: rowTitle(),
-      results: items.map(toCardData),
+      results: cards,
       noimage: true,
       more: false,
     }, {
       nomore: true,
       object: { source: 'tmdb' },
+      cardClass: (element: unknown, params: unknown) => {
+        const card = new (Lampa as any).Card(element, params);
+        // Our row already shows the synced season/episode badge; Lampa's own
+        // card_episodes mark reads the native Timeline and can show a stale
+        // episode that conflicts with the synced record.
+        card.watched = function () {};
+        return card;
+      },
     }) as LineLike;
 
     if (typeof line.create === 'function') line.create();
     this.wire(line, comp);
     const html = line.render();
     html.addClass(this.markerClass);
+    html.each((index: number, node: unknown) => { if (index === 0) this.node = node; });
     this.decorate(html);
     this.insert(html, context.render);
 
     comp.items.unshift(line);
-    if (wasFocused) {
+    if (wasFocused || initialFocus) {
       comp.active = 0;
       try {
         const controller = typeof Lampa !== 'undefined' && Lampa.Controller
           && typeof Lampa.Controller.enabled === 'function'
           ? Lampa.Controller.enabled() : null;
-        if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
+        if (wasFocused && typeof line.toggle === 'function') line.toggle();
+        else if (controller && controller.name === 'content' && typeof line.toggle === 'function') line.toggle();
+        else if (comp.scroll && typeof comp.scroll.update === 'function') comp.scroll.update(html);
       } catch (e) {
         // Focus restoration must not prevent the refreshed row from rendering.
       }
@@ -110,6 +160,8 @@ export class ContinueRow {
     this.comp = comp;
     this.currentLine = line;
     this.currentItems = itemsKey;
+    this.currentContext = contextKey;
+    this.currentKeys = itemKeys;
     this.deferred = false;
     try {
       if (typeof Lampa !== 'undefined' && Lampa.Layer && typeof Lampa.Layer.visible === 'function') {
@@ -124,9 +176,79 @@ export class ContinueRow {
     this.refresh(true);
   }
 
+  actionFor(card: unknown): RowCardAction | null {
+    const mounted = this.mainContext();
+    if (!mounted || !card || typeof card !== 'object' || !this.currentLine || !this.node || mounted.comp !== this.comp
+      || this.comp.items.indexOf(this.currentLine) === -1) return null;
+    let present = false;
+    mounted.render.find('.' + this.markerClass).each((_index: number, node: unknown) => { if (node === this.node) present = true; });
+    if (!present || !this.deps.getShowRow()) return null;
+    const data = card as Record<string, unknown>;
+    const own = Object.prototype.hasOwnProperty;
+    if (!own.call(data, 'lwsyncCardToken') || typeof data.lwsyncCardToken !== 'string') return null;
+    const owned = this.cards[data.lwsyncCardToken];
+    if (!owned || owned.id !== data.id) return null;
+    const action = owned.action;
+    if (this.deps.getProfileId && action.profileId !== this.deps.getProfileId()) return null;
+    if (this.deps.getSpace && action.space !== this.deps.getSpace()) return null;
+    if (!own.call(data, 'lwsyncProfileId') || data.lwsyncProfileId !== action.profileId
+      || !own.call(data, 'lwsyncSpace') || data.lwsyncSpace !== action.space
+      || !own.call(data, 'lwsyncMount') || data.lwsyncMount !== this.mount) return null;
+    return action;
+  }
+
   remove(): void {
+    const line = this.currentLine;
+    const comp = this.comp;
+    const focused = !!line && !!comp && comp.items[comp.active] === line;
     this.clearRetry();
+    this.clearMenuFlush();
     this.detach();
+    if (focused) this.restoreContentController(line);
+  }
+
+  private menuOpen(): boolean {
+    try {
+      return !!(typeof Lampa !== 'undefined' && Lampa && Lampa.Select
+        && typeof Lampa.Select.opened === 'function' && Lampa.Select.opened());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private scheduleMenuFlush(): void {
+    if (this.menuTimer !== null || typeof setTimeout !== 'function') return;
+    const timer = setTimeout(() => {
+      if (this.menuTimer !== timer) return;
+      this.menuTimer = null;
+      if (this.menuOpen()) {
+        this.scheduleMenuFlush();
+        return;
+      }
+      const pending = this.pendingRefresh;
+      this.pendingRefresh = null;
+      if (pending) this.refresh(pending.force);
+    }, 50);
+    this.menuTimer = timer;
+  }
+
+  private clearMenuFlush(): void {
+    if (this.menuTimer !== null && typeof clearTimeout === 'function') clearTimeout(this.menuTimer);
+    this.menuTimer = null;
+    this.pendingRefresh = null;
+  }
+
+  private restoreContentController(line: LineLike): void {
+    try {
+      if (typeof Lampa === 'undefined' || !Lampa || !Lampa.Controller) return;
+      const current = typeof Lampa.Controller.enabled === 'function' ? Lampa.Controller.enabled() : null;
+      if (current && current.controller && current.controller.link === line
+        && typeof Lampa.Controller.toggle === 'function') {
+        Lampa.Controller.toggle('content');
+      }
+    } catch (e) {
+      // Restoring the main controller must not break row cleanup.
+    }
   }
 
   private scheduleRetry(): void {
@@ -151,6 +273,10 @@ export class ContinueRow {
     const comp = this.comp;
     this.currentLine = null;
     this.currentItems = '';
+    this.currentContext = '';
+    this.cards = Object.create(null);
+    this.node = null;
+    this.currentKeys = [];
     this.comp = null;
     this.deferred = false;
     if (!line) return;
@@ -194,6 +320,7 @@ export class ContinueRow {
     const row = this;
 
     line.onSelect = function (target: any, cardData: any) {
+      if (line !== row.currentLine) return;
       row.select(target, cardData);
     };
 

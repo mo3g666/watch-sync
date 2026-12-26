@@ -75,6 +75,24 @@ describe('Outbox', () => {
     expect(ob.get('p', 'k')).toEqual(rec);
   });
 
+  it('preserves the PUT attempt version across instances and detects applied or superseded writes', () => {
+    createHost();
+    const store = lampaStore();
+    const first = new Outbox(store);
+    const draft = { key: 'tmdb_1', id: 1, title: 'A', source: 'tmdb', time: 100 } as any;
+    first.put('p1', 'tmdb_1', draft);
+    const id = first.getEntry('p1', 'tmdb_1')!.id!;
+    expect(first.preparePut('p1', 'tmdb_1', id, 'v-base', 'content-A')).toBe('send');
+    expect(first.preparePut('p1', 'tmdb_1', id, 'v-base', 'content-base')).toBe('send');
+    expect(first.preparePut('p1', 'tmdb_1', id, 'v-A', 'content-A')).toBe('applied');
+    expect(first.preparePut('p1', 'tmdb_1', id, 'v-B', 'content-B')).toBe('superseded');
+    const restarted = new Outbox(store);
+    expect(restarted.preparePut('p1', 'tmdb_1', id, 'v-B', 'content-B')).toBe('superseded');
+    expect(restarted.preparePut('p1', 'tmdb_1', id, 'v-base', 'content-base')).toBe('send');
+    restarted.remove('p1', 'tmdb_1');
+    expect(store.get('lws_put_attempt_' + JSON.stringify(['p1', 'tmdb_1']), null)).toBeNull();
+  });
+
   it('isolates stored records from caller and reader mutations', () => {
     createHost(); const store = lampaStore(); const ob = new Outbox(store);
     const input: any = { ...draft('k', 100), card: { id: 1, source: 'tmdb', title: 'Card' } };

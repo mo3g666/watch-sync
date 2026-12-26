@@ -32,6 +32,7 @@ beforeEach(() => {
   errors = [];
   row = new ContinueRow({
     getRecords: () => records,
+    getProfileId: () => 'p1',
     getShowRow: () => showRow,
     onLaunch: (record) => { launched.push(record); },
     onSelectError: (msg) => { errors.push(msg); },
@@ -98,6 +99,31 @@ describe('ContinueRow', () => {
     expect(host.layerVisibleCalls[0].html.nodes[0]).toBe(host.$('.lwsync-row').nodes[0]);
   });
 
+  it('focuses and scrolls to the row on the first insert into a freshly opened main', () => {
+    records = [rec('first')];
+    const update = vi.fn();
+    mainComp().scroll = { update };
+
+    row.refresh();
+
+    expect(mainComp().active).toBe(0);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][0].nodes[0]).toBe(host.$('.lwsync-row').nodes[0]);
+  });
+
+  it('keeps focus on the active row when the row is inserted while another row is focused', () => {
+    records = [rec('first')];
+    mainComp().items.push({ toggle: vi.fn() }, { toggle: vi.fn() });
+    mainComp().active = 1;
+    const update = vi.fn();
+    mainComp().scroll = { update };
+
+    row.refresh();
+
+    expect(mainComp().active).toBe(2);
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('keeps the existing line when refreshed with unchanged records', () => {
     records = [rec('first')];
     row.refresh();
@@ -128,12 +154,16 @@ describe('ContinueRow', () => {
     expect(line.opts.results).toHaveLength(3);
     expect(line.opts.noimage).toBe(true);
     expect(line.opts.more).toBe(false);
-    expect(line.options).toEqual({ nomore: true, object: { source: 'tmdb' } });
+    expect(line.options).toEqual({
+      nomore: true,
+      object: { source: 'tmdb' },
+      cardClass: expect.any(Function),
+    });
     expect((line.opts.results as any[]).map((item) => item.lwsync)).toEqual([first, second, third]);
     expect(host.$('.lwsync-row').length).toBe(1);
     expect(mainComp().items[0]).toBe(line);
     expect(mainComp().items).toHaveLength(1);
-    expect(mainComp().active).toBe(1);
+    expect(mainComp().active).toBe(0);
     expect(host.$('.items-line').length).toBe(2);
     expect(host.$('.items-line').nodes[0].classes.has('lwsync-row')).toBe(true);
     expect(line.renderCalls).toBe(1);
@@ -154,7 +184,7 @@ describe('ContinueRow', () => {
     const comp = mainComp();
     const line = host.interactionLines[0];
     expect(comp.items).toEqual([line]);
-    expect(comp.active).toBe(1);
+    expect(comp.active).toBe(0);
     expect(host.$('.lwsync-row').length).toBe(1);
     expect(host.$('.card').length).toBe(1);
 
@@ -291,6 +321,88 @@ describe('ContinueRow', () => {
     expect(mainComp().active).toBe(1);
   });
 
+  it('suppresses Lampa episode marks on our row cards', () => {
+    records = [rec('first', { season: 2, episode: 8 })];
+    row.refresh();
+    const options = host.interactionLines[0].options as { cardClass?: (element: unknown, params: unknown) => any };
+    expect(typeof options.cardClass).toBe('function');
+    let watchedCalls = 0;
+    (host.Lampa as any).Card = function (this: any) {
+      this.watched = () => { watchedCalls++; };
+    };
+    const card = options.cardClass!({}, {});
+    card.watched();
+    expect(watchedCalls).toBe(0);
+  });
+
+  it('defers rebuilding while the Lampa action menu is open and flushes after close', () => {
+    records = [rec('first')];
+    row.refresh();
+    const previous = host.interactionLines[0];
+    let opened = true;
+    (host.Lampa.Select as any).opened = () => opened;
+
+    records = [rec('second')];
+    row.refresh();
+
+    expect(host.interactionLines).toHaveLength(1);
+    expect(mainComp().items[0]).toBe(previous);
+
+    opened = false;
+    vi.advanceTimersByTime(50);
+
+    expect(host.interactionLines).toHaveLength(2);
+    const rebuilt = host.interactionLines[1];
+    expect(mainComp().items[0]).toBe(rebuilt);
+    expect((rebuilt.opts.results as any[]).map(item => item.lwsync.key)).toEqual(['second']);
+  });
+
+  it('hands the active row controller to the rebuilt line while focused', () => {
+    records = [rec('first', { updatedAt: 500 })];
+    row.refresh();
+    const firstLine = host.interactionLines[0];
+    const toggled: any[] = [];
+    (host.Lampa as any).Controller = {
+      enabled: () => ({ name: 'items_line', controller: { link: firstLine } }),
+      toggle: vi.fn(),
+    };
+    mainComp().active = 0;
+
+    const proto = Object.getPrototypeOf(firstLine);
+    const originalToggle = proto.toggle;
+    proto.toggle = function (this: any) { toggled.push(this); };
+    try {
+      records = [rec('second', { updatedAt: 600 })];
+      row.refresh();
+    } finally {
+      proto.toggle = originalToggle;
+    }
+
+    const rebuilt = host.interactionLines[1];
+    expect(toggled).toEqual([rebuilt]);
+  });
+
+  it('rebuilds immediately while focused when a displayed card is removed', () => {
+    const first = rec('first', { updatedAt: 500 });
+    const second = rec('second', { updatedAt: 600 });
+    records = [first, second];
+    row.refresh();
+    const previous = host.interactionLines[0];
+    mainComp().active = 0;
+
+    records = [second];
+    row.refresh();
+
+    expect(host.interactionLines).toHaveLength(2);
+    const rebuilt = host.interactionLines[1];
+    expect(mainComp().items[0]).toBe(rebuilt);
+    expect(mainComp().active).toBe(0);
+    const results = rebuilt.opts.results as any[];
+    expect(results.map(item => item.lwsync.key)).toEqual(['second']);
+    expect(results[0].lwsyncProfileId).toBe('p1');
+    expect(mainComp().items.indexOf(previous)).toBe(-1);
+  });
+
   it('rebuilds a deferred row when moving focus up to the header', () => {
     const first = rec('first', { updatedAt: 500 });
     records = [first];
@@ -347,7 +459,7 @@ describe('ContinueRow', () => {
     const oldComp = mainComp();
     const line = host.interactionLines[0];
     expect(oldComp.items).toEqual([line]);
-    expect(oldComp.active).toBe(1);
+    expect(oldComp.active).toBe(0);
 
     host.Lampa.Activity.active = () => ({ component: 'full', activity: {} });
     row.refresh();

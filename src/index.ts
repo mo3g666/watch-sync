@@ -1,23 +1,27 @@
 import { createAdapter } from './adapters';
 import { Capture } from './capture';
 import { getConfig, isEnabled, KEYS } from './config';
+import { Deletions } from './deletions';
+import { Environment } from './environment';
+import { hookFavoriteRemove } from './favoriteRemove';
 import { applyHeadUi } from './headUi';
 import { httpJson } from './http';
 import { t } from './i18n';
 import type { HttpRequestOptions } from './http';
 import { log, notify } from './log';
 import { MirrorStore } from './mirror';
-import { Outbox } from './outbox';
+import { Outbox, PUT_ACK_PREFIX, PUT_ATTEMPT_PREFIX } from './outbox';
 import { ProfilePanel } from './panel';
 import { PlayerController } from './player';
 import { ProfileManager } from './profiles';
 import { ContinueRow } from './row';
+import type { RowCardAction } from './row';
 import { registerSettings } from './settings';
-import { switchTimelineProfile } from './snapshots';
-import { lampaStore } from './storage';
+import { connectionFingerprint, connectionStorageKey } from './space';
+import { lampaStore, readMap } from './storage';
 import { SyncEngine } from './sync';
 import type { ProfileActions } from './sync';
-import type { Callback, PluginConfig, StorageAdapter } from './types';
+import type { Callback, KeyValueStore, PluginConfig, Profile, StorageAdapter } from './types';
 
 const win: { appready?: boolean; lwsync_ready?: boolean } = typeof window !== 'undefined'
   ? window as Window & { appready?: boolean; lwsync_ready?: boolean }
@@ -61,28 +65,46 @@ function boot(): void {
   if (win.lwsync_ready) return;
   win.lwsync_ready = true;
 
-  const store = lampaStore();
+  const nativeStore = lampaStore();
+  const environment = new Environment();
   let currentCfg = getConfig();
+  let space = connectionFingerprint(currentCfg);
   let connectionEpoch = 0;
+  const profileIndex = 'lws_profile_incarnations';
+  const historyReadyPrefix = 'lws_history_ready_';
+  function localKey(key: string, scope: string): string {
+    return key === KEYS.ACTIVE_PROFILE || key === KEYS.OUTBOX || key === profileIndex
+      || key.indexOf(KEYS.MIRROR_PREFIX) === 0 || key.indexOf(KEYS.SNAPSHOT_PREFIX) === 0 || key.indexOf(historyReadyPrefix) === 0
+      || key.indexOf(PUT_ACK_PREFIX) === 0 || key.indexOf(PUT_ATTEMPT_PREFIX) === 0 ? connectionStorageKey(scope, key) : key;
+  }
+  function scopedStore(scope: () => string): KeyValueStore {
+    return {
+      get: (key, def) => nativeStore.get(localKey(key, scope()), def),
+      set: (key, value) => nativeStore.set(localKey(key, scope()), value),
+      remove: key => nativeStore.remove(localKey(key, scope())),
+    };
+  }
+  const store = scopedStore(() => space);
   // Check each response before the adapter can continue a multi-request operation.
   function connectionHttp<T>(opts: HttpRequestOptions, cb: Callback<T>): void {
     const epoch = connectionEpoch;
     httpJson<T>(opts, (err, result) => {
-      if (epoch !== connectionEpoch) return cb({ status: 0, message: connectionChangedMessage() });
+      if (epoch !== connectionEpoch && !opts.finalHistoryMutation) return cb({ status: 0, message: connectionChangedMessage() });
       cb(err, result);
     });
   }
-  let currentAdapter = connect(currentCfg, connectionHttp);
+  let binding: { space: string; adapter: StorageAdapter | null } | null = null;
 
-  function withConnection<T>(cb: Callback<T>, run: (connection: StorageAdapter, done: Callback<T>) => void): void {
-    const connection = currentAdapter;
+  function withConnection<T>(cb: Callback<T>, run: (connection: StorageAdapter, done: Callback<T>) => void, acceptLate = false): void {
+    const origin = binding;
+    const connection = origin?.adapter;
     const epoch = connectionEpoch;
-    if (!connection || !isEnabled(currentCfg)) {
+    if (!origin || !connection || origin.space !== space || !isEnabled(currentCfg)) {
       cb({ status: 0, message: unavailableMessage() });
       return;
     }
     run(connection, (err, result) => {
-      if (connection !== currentAdapter || epoch !== connectionEpoch) {
+      if (!acceptLate && (origin !== binding || epoch !== connectionEpoch)) {
         cb({ status: 0, message: connectionChangedMessage() });
         return;
       }
@@ -91,22 +113,56 @@ function boot(): void {
   }
 
   const adapter: StorageAdapter = {
-    get initialProfileId() { return currentAdapter ? currentAdapter.initialProfileId : 'main'; },
+    get initialProfileId() { return binding?.adapter?.initialProfileId || 'main'; },
+    get guardedHistory() { return binding?.adapter?.guardedHistory; },
+    get emptyHistoryAuthoritative() { return binding?.adapter?.emptyHistoryAuthoritative; },
     getState(cb) { withConnection(cb, (connection, done) => connection.getState(done)); },
+    createInitialProfile(profile, cb) {
+      withConnection(cb, (connection, done) => connection.createInitialProfile!(profile, done));
+    },
     putProfile(profile, cb) { withConnection(cb, (connection, done) => connection.putProfile(profile, done)); },
+    renameProfile(profile, cb) { withConnection(cb, (connection, done) => connection.renameProfile!(profile, done)); },
     deleteProfile(id, cb) { withConnection(cb, (connection, done) => connection.deleteProfile(id, done)); },
     setDefault(id, cb) { withConnection(cb, (connection, done) => connection.setDefault(id, done)); },
     listHistory(id, limit, cb) { withConnection(cb, (connection, done) => connection.listHistory(id, limit, done)); },
-    putRecord(id, key, record, cb) { withConnection(cb, (connection, done) => connection.putRecord(id, key, record, done)); },
-    deleteRecord(id, key, cb) { withConnection(cb, (connection, done) => connection.deleteRecord(id, key, done)); },
-    cleanup(ids, cb) { withConnection(cb, (connection, done) => connection.cleanup(ids, done)); },
+    putRecord(id, key, record, cb, guard) {
+      withConnection(cb, (connection, done) => connection.putRecord(id, key, record, done, guard), !!guard);
+    },
+    deleteRecord(id, key, cb, guard) {
+      withConnection(cb, (connection, done) => connection.deleteRecord(id, key, done, guard), !!guard);
+    },
+    cleanup(ids, cb, gate) { withConnection(cb, (connection, done) => connection.cleanup(ids, done, gate)); },
     ping(cb) { withConnection(cb, (connection, done) => connection.ping(done)); },
   };
 
   const outbox = new Outbox(store);
-  const profiles = new ProfileManager(adapter, store);
+  const deletions = new Deletions(store);
+  const profiles = new ProfileManager(adapter, store, reconcileIncarnations, false);
   const mirrorFor = (id: string): MirrorStore => new MirrorStore(store, id);
   const isPlayerOpen = (): boolean => !!(Lampa.Player && typeof Lampa.Player.opened === 'function' && Lampa.Player.opened());
+
+  function reconcileIncarnations(loaded: Profile[]): void {
+    const previous = readMap<number>(store, profileIndex);
+    if (loaded.length === 0 && adapter.emptyHistoryAuthoritative === false) {
+      if (Object.keys(previous).length || profiles.getActiveId()) throw new Error('Empty PocketBase profile list is not authoritative');
+      return;
+    }
+    const next: Record<string, number> = {};
+    loaded.forEach(profile => {
+      Object.defineProperty(next, profile.id, {
+        value: profile.createdAt, enumerable: true, writable: true, configurable: true,
+      });
+    });
+    Object.keys(previous).forEach(id => {
+      if (previous[id] === next[id]) return;
+      if (id === profiles.getActiveId()) {
+        capture.invalidate();
+        row.remove();
+      }
+      sync.cleanupLocalProfile(id);
+    });
+    store.set(profileIndex, next);
+  }
 
   function getDeviceId(): string {
     const saved = store.get<unknown>(KEYS.DEVICE, '');
@@ -117,21 +173,36 @@ function boot(): void {
   }
 
   const sync = new SyncEngine({
-    adapter, profiles, outbox, store, mirrorFor, getConfig, isPlayerOpen,
+    adapter, profiles, outbox, deletions, store, mirrorFor, getConfig: () => currentCfg, isPlayerOpen,
+    canReplay: id => typeof readMap<number>(store, profileIndex)[id] === 'number',
+    canPublish: id => {
+      const incarnation = readMap<number>(store, profileIndex)[id];
+      return typeof incarnation === 'number' && store.get<unknown>(historyReadyPrefix + id, null) === incarnation;
+    },
+    onHistoryLoaded: id => {
+      const incarnation = readMap<number>(store, profileIndex)[id];
+      if (typeof incarnation === 'number') store.set(historyReadyPrefix + id, incarnation);
+    },
+    revokePublish: id => { store.remove(historyReadyPrefix + id); },
+    onProfileCleaned: id => store.remove(historyReadyPrefix + id),
+    getSpace: () => space,
+    getIncarnation: (scope, id) => readMap<number>(nativeStore, localKey(profileIndex, scope))[id],
+    outboxForSpace: scope => new Outbox(scopedStore(() => scope)),
     notify: syncNotify,
     onProfileFallback: (deletedId, activeId) => {
       if (getConfig().debug) log(t('log.profileFallback'), deletedId, activeId);
     },
     onChange: () => { row.refresh(); panel.refresh(); },
-    onProfileSwitched: () => { row.forceUpdate(); panel.refresh(); },
+    onProfileSwitched: () => { capture.invalidate(); row.forceUpdate(); panel.refresh(); },
+    onRecordRemoved: key => capture.invalidateRecord(key),
     onPlayerDestroyedRefresh: () => sync.refresh(true),
   });
   const player = new PlayerController({ notify: userNotify, now: () => Date.now() });
   const capture = new Capture({
-    outbox, mirrorFor, getDeviceId, getConfig,
-    getActiveProfileId: () => profiles.getActiveId(),
+    outbox, deletions, mirrorFor, getDeviceId, getConfig: () => currentCfg,
+    getActiveProfileId: () => binding && isEnabled(currentCfg) ? profiles.getActiveId() : '',
     onQueued: (profileId, key) => {
-      if (currentAdapter && isEnabled(currentCfg)) sync.queueFlush(profileId, key);
+      if (binding?.adapter && isEnabled(currentCfg)) sync.queueFlush(profileId, key);
     },
     onChanged: () => { row.forceUpdate(); },
     onPlayerDestroyed: () => sync.refresh(true),
@@ -141,9 +212,15 @@ function boot(): void {
       const activeId = profiles.getActiveId();
       if (!activeId) return [];
       const records = mirrorFor(activeId).all();
-      return Object.keys(records).map(key => records[key]);
+      const hidden: Record<string, boolean> = Object.create(null);
+      deletions.entries(space).forEach(entry => { if (entry.profileId === activeId) hidden[entry.key] = true; });
+      return Object.keys(records)
+        .map(key => records[key])
+        .filter(record => !hidden[record.key]);
     },
-    getShowRow: () => getConfig().showRow,
+    getProfileId: () => profiles.getActiveId(),
+    getSpace: () => space,
+    getShowRow: () => !!binding && isEnabled(currentCfg) && currentCfg.showRow,
     onLaunch: record => player.launch(record),
     onSelectError: userNotify,
   });
@@ -167,7 +244,7 @@ function boot(): void {
     remove: (id, cb) => profiles.deleteProfile(id, (err, result) => {
       if (!err) {
         sync.cleanupLocalProfile(id);
-        if (result && result.activeSwitched) switchTimelineProfile(store, null, profiles.getActiveId());
+        if (result && result.activeSwitched) { capture.invalidate(); row.remove(); }
         sync.refresh(true);
         panel.refresh();
       }
@@ -175,19 +252,85 @@ function boot(): void {
     }),
   };
   const panel = new ProfilePanel(panelActions, syncNotify);
+  let pendingFavoriteRemoval: RowCardAction | null = null;
+
+  function menuOpen(): boolean {
+    try {
+      return !!(typeof Lampa !== 'undefined' && Lampa && Lampa.Select
+        && typeof Lampa.Select.opened === 'function' && Lampa.Select.opened());
+    } catch {
+      return false;
+    }
+  }
+
+  function settlePendingFavoriteRemoval(active: any): void {
+    const action = pendingFavoriteRemoval;
+    pendingFavoriteRemoval = null;
+    if (!action) return;
+    const items = active && Array.isArray(active.items) ? active.items : null;
+    let historyItem: any = null;
+    if (items) {
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item && item.where === 'history' && item.checkbox) {
+          historyItem = item;
+          break;
+        }
+      }
+    }
+    if (historyItem && historyItem.checked === false) {
+      sync.removeActiveRecord(action.key, action.profileId, action.space);
+    }
+  }
+
+  function bindMenuClose(): void {
+    const select = typeof Lampa !== 'undefined' && Lampa ? Lampa.Select : null;
+    const listener = select && select.listener;
+    if (!listener || typeof listener.follow !== 'function') return;
+    listener.follow('close', (event: any) => {
+      settlePendingFavoriteRemoval(event && event.active);
+    });
+    listener.follow('hide', (event: any) => {
+      if (!pendingFavoriteRemoval) return;
+      const active = event && event.active;
+      setTimeout(() => {
+        if (pendingFavoriteRemoval) settlePendingFavoriteRemoval(active);
+      }, 0);
+    });
+    listener.follow('preshow', () => { pendingFavoriteRemoval = null; });
+  }
+
+  function initializeConnection(): boolean {
+    binding = null;
+    space = connectionFingerprint(currentCfg);
+    try { profiles.resetProfileCache(); }
+    catch { return false; }
+    binding = { space, adapter: connect(currentCfg, connectionHttp) };
+    return true;
+  }
+
+  function stopConnection(): void {
+    connectionEpoch += 1;
+    sync.stop();
+    capture.invalidate();
+    row.remove();
+  }
 
   function applyConfig(): void {
-    const next = getConfig();
+    let next: PluginConfig;
+    try { next = getConfig(); }
+    catch {
+      binding = null;
+      stopConnection();
+      return;
+    }
     const changed = next.backend !== currentCfg.backend || next.url !== currentCfg.url || next.key !== currentCfg.key;
     const enabledChanged = next.enabled !== currentCfg.enabled;
+    const reconnect = changed || !binding || (hasConnectionSettings(next) && !binding.adapter);
+    if (reconnect || enabledChanged) stopConnection();
     currentCfg = next;
-    const reconnect = changed || (hasConnectionSettings(next) && !currentAdapter);
-    if (reconnect || enabledChanged) connectionEpoch += 1;
-    if (reconnect) {
-      profiles.resetProfileCache();
-      currentAdapter = connect(next, connectionHttp);
-    }
-    if (reconnect || !isEnabled(next)) sync.stop();
+    environment.setActive(isEnabled(next));
+    if (reconnect && !initializeConnection()) return;
     if (next.enabled && !isEnabled(next) && (changed || enabledChanged)) {
       userNotify(t('sync.configurePrompt'));
     }
@@ -197,9 +340,21 @@ function boot(): void {
     row.refresh();
   }
 
-  sync.start();
+  environment.setActive(isEnabled(currentCfg));
+  if (initializeConnection()) sync.start();
+  else sync.stop();
   capture.start();
   player.hookPlayer();
+  hookFavoriteRemove((record, profileId, card) => {
+    const action = row.actionFor(card);
+    if (!action || action.key !== record.key || action.profileId !== profileId) return;
+    if (menuOpen()) {
+      pendingFavoriteRemoval = action;
+      return;
+    }
+    sync.removeActiveRecord(action.key, action.profileId, action.space);
+  });
+  bindMenuClose();
   applyHeadUi(getConfig());
   if (Lampa.Listener && typeof Lampa.Listener.follow === 'function') {
     Lampa.Listener.follow('activity', (event: { type?: string; component?: string } | null) => {

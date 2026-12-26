@@ -53,7 +53,7 @@ export interface RecordData {
 }
 
 export type RecordDraft = Omit<RecordData, 'updatedAt'>;
-export type MirrorRecord = RecordData & { pending?: boolean; started?: boolean };
+export type MirrorRecord = RecordData & { pending?: boolean; started?: boolean; replacedEpisode?: { season: number; episode: number } };
 
 export interface BackendState {
   profiles: Profile[];
@@ -78,15 +78,37 @@ export interface KeyValueStore {
   remove(key: string): void;
 }
 
+export interface CleanupCandidate {
+  profileId: string;
+  key: string;
+  updatedAt: number;
+  orphan: boolean;
+}
+
+export type CleanupGate = (candidate: CleanupCandidate,
+  run: (stillSafe: () => boolean, done: Callback<void>) => void, done: Callback<void>) => void;
+
+export interface HistoryMutation {
+  createdAt: number;
+  current: () => boolean;
+  preparePut?: (version: string, content: string) => 'send' | 'applied' | 'superseded' | 'blocked';
+  prepareDelete?: (version: string) => 'send' | 'superseded' | 'blocked';
+  applied: () => void;
+}
+
 export interface StorageAdapter {
   readonly initialProfileId: string;
+  readonly guardedHistory?: boolean;
+  readonly emptyHistoryAuthoritative?: boolean;
   getState(cb: Callback<BackendState>): void;
+  createInitialProfile?(profile: Profile, cb: Callback<void>): void;
+  renameProfile?(profile: Profile, cb: Callback<void>): void;
   putProfile(profile: Profile, cb: Callback<void>): void;
   deleteProfile(id: string, cb: Callback<void>): void;
   setDefault(id: string, cb: Callback<void>): void;
   listHistory(profileId: string, limit: number, cb: Callback<RecordData[]>): void;
-  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>): void;
-  deleteRecord(profileId: string, key: string, cb: Callback<void>): void;
-  cleanup(validProfileIds: string[], cb: Callback<void>): void;
+  putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void;
+  deleteRecord(profileId: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void;
+  cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void;
   ping(cb: Callback<void>): void;
 }

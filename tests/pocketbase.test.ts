@@ -266,6 +266,44 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
 runAdapterContract('pocketbase', () => makeFake().adapter);
 
 describe('PocketBase REST adapter', () => {
+  it('rejects a truncated profile page even when every returned row is valid', async () => {
+    const fake = makeFake();
+    fake.seed('sync_profiles', { name: 'Main', avatar: 'a1' });
+    const adapter = new PocketBaseAdapter(config, (opts, cb) => fake.http(opts, (err, result: any) => {
+      cb(err, result?.items ? { ...result, totalItems: 2 } : result);
+    }));
+    await expect(call<BackendState>(cb => adapter.getState(cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it('does not acknowledge DELETE for an empty lookup claiming one result', async () => {
+    const adapter = new PocketBaseAdapter(config, (_opts, cb) => cb(null, {
+      page: 1, perPage: 1, totalItems: 1, totalPages: 1, items: [],
+    } as never));
+    await expect(call<void>(cb => adapter.deleteRecord('lwsdefault00001', draft.key, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it.each(['id', 'content_key'])('rejects duplicate history %s', async field => {
+    const fake = makeFake();
+    const profile = 'lwsdefault00001';
+    const first = fake.seed('sync_history', historyRow(profile, draft.key));
+    fake.seed('sync_history', historyRow(profile, 'tmdb_2', { [field]: first[field] }));
+    await expect(call<RecordData[]>(cb => fake.adapter.listHistory(profile, 50, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
+  it('reads PocketBase UTC dates with a space without using the host Date.parse', async () => {
+    const fake = makeFake();
+    const profile = 'lwsdefault00001';
+    fake.seed('sync_profiles', { id: profile, name: 'Main', avatar: 'a1', created: '2026-01-02 03:04:05.678Z' });
+    fake.seed('sync_history', historyRow(profile, draft.key, { updated: '2026-01-02 03:04:05.678Z' }));
+    const parse = vi.spyOn(Date, 'parse').mockReturnValue(NaN);
+    try {
+      const state = await call<BackendState>(cb => fake.adapter.getState(cb));
+      const rows = await call<RecordData[]>(cb => fake.adapter.listHistory(profile, 50, cb));
+      const time = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+      expect(state.profiles[0].createdAt).toBe(time);
+      expect(rows[0].updatedAt).toBe(time);
+    } finally { parse.mockRestore(); }
+  });
   it('creates a PocketBase adapter with the main initial profile', () => {
     const adapter = createAdapter('pocketbase', config);
     expect(adapter).toBeInstanceOf(PocketBaseAdapter);
@@ -314,7 +352,7 @@ describe('PocketBase REST adapter', () => {
   it('paginates all profiles in getState beyond the 200-item page', async () => {
     const { adapter, requests, seed } = makeFake();
     for (let index = 0; index < 201; index += 1) {
-      seed('sync_profiles', { id: 'p' + index, name: 'P' + index, avatar: 'a' + index });
+      seed('sync_profiles', { name: 'P' + index, avatar: 'a' + index });
     }
     const state = await call<BackendState>(cb => adapter.getState(cb));
     expect(state.profiles).toHaveLength(201);
@@ -552,6 +590,37 @@ describe('PocketBase REST adapter', () => {
     }
   });
 
+  it('treats a 404 on DELETE as already deleted', async () => {
+    const { adapter, http, db } = makeFake();
+    const profileId = adapter.initialProfileId;
+    db.sync_history.push({
+      id: 'h00000000000001',
+      created: new Date(10000).toISOString(),
+      updated: new Date(10000).toISOString(),
+      ...historyRow(profileId, draft.key),
+    });
+    const raceHttp: typeof httpJson = <T>(opts: HttpRequestOptions, cb: Callback<T>) => {
+      if (opts.method === 'DELETE') {
+        cb({ status: 404, message: 'HTTP 404' });
+        return;
+      }
+      http(opts, cb);
+    };
+    const raceAdapter = new PocketBaseAdapter(config, raceHttp, () => 10000);
+    await expect(call<void>(cb => raceAdapter.deleteRecord(profileId, draft.key, cb))).resolves.toBeUndefined();
+  });
+
+  it('reports malformed list responses as errors instead of an empty history', async () => {
+    const http: typeof httpJson = <T>(_opts: HttpRequestOptions, cb: Callback<T>) => {
+      cb(null, {} as T);
+    };
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb)))
+      .rejects.toMatchObject({ status: 0, message: 'Invalid PocketBase response' });
+    await expect(call<void>(cb => adapter.deleteRecord('main', draft.key, cb)))
+      .rejects.toMatchObject({ status: 0, message: 'Invalid PocketBase response' });
+  });
+
   it('deletes profiles through the profiles endpoint', async () => {
     const { adapter, requests } = makeFake();
     const profile: Profile = { id: 'lwsdefault00001', name: 'A', avatar: 'a1', createdAt: 1 };
@@ -566,43 +635,51 @@ describe('PocketBase REST adapter', () => {
   it('cleanup removes orphan history and old completed records across pages', async () => {
     const serverNow = LIMITS.COMPLETED_RETENTION_MS + 100;
     const { adapter, requests, seed, db } = makeFake({ serverNow });
+    const mainId = adapter.initialProfileId;
+    const otherId = 'otherprofile001';
+    const orphanId = 'orphanprofile01';
     const expiredMain = seed('sync_history', {
-      id: 'expired00000001', ...historyRow('main', 'expired', { completed: true, updated: new Date(99).toISOString() }),
+      id: 'expired00000001', ...historyRow(mainId, 'expired', { completed: true, updated: new Date(99).toISOString() }),
     });
     const edgeMain = seed('sync_history', {
-      id: 'edge00000000001', ...historyRow('main', 'edge', { completed: true, updated: new Date(100).toISOString() }),
+      id: 'edge00000000001', ...historyRow(mainId, 'edge', { completed: true, updated: new Date(100).toISOString() }),
     });
     const freshMain = seed('sync_history', {
-      id: 'fresh0000000001', ...historyRow('main', 'fresh', { completed: true, updated: new Date(101).toISOString() }),
+      id: 'fresh0000000001', ...historyRow(mainId, 'fresh', { completed: true, updated: new Date(101).toISOString() }),
     });
     const inProgress = seed('sync_history', {
-      id: 'progress0000001', ...historyRow('main', 'inProgress', { completed: false, updated: new Date(50).toISOString() }),
+      id: 'progress0000001', ...historyRow(mainId, 'inProgress', { completed: false, updated: new Date(50).toISOString() }),
     });
     const otherExpired = seed('sync_history', {
-      id: 'otherexp0000001', ...historyRow('other', 'expired', { completed: true, updated: new Date(80).toISOString() }),
+      id: 'otherexp0000001', ...historyRow(otherId, 'expired', { completed: true, updated: new Date(80).toISOString() }),
     });
     for (let index = 0; index < 495; index += 1) {
-      seed('sync_history', historyRow('main', 'filler_' + index, { updated: new Date(200).toISOString() }));
+      seed('sync_history', historyRow(mainId, 'filler_' + index, { updated: new Date(200).toISOString() }));
     }
     const orphanStray = seed('sync_history', {
-      id: 'orphanstray0001', ...historyRow('orphan', 'stray', { completed: false, updated: new Date(200).toISOString() }),
+      id: 'orphanstray0001', ...historyRow(orphanId, 'stray', { completed: false, updated: new Date(200).toISOString() }),
     });
     const lateExpired = seed('sync_history', {
-      id: 'lateexpired0001', ...historyRow('main', 'lateExpired', { completed: true, updated: new Date(99).toISOString() }),
+      id: 'lateexpired0001', ...historyRow(mainId, 'lateExpired', { completed: true, updated: new Date(99).toISOString() }),
     });
     const lateKeep = seed('sync_history', {
-      id: 'latekeep0000001', ...historyRow('main', 'lateKeep', { completed: false, updated: new Date(99).toISOString() }),
+      id: 'latekeep0000001', ...historyRow(mainId, 'lateKeep', { completed: false, updated: new Date(99).toISOString() }),
     });
     expect(db.sync_history).toHaveLength(503);
 
-    await call<void>(cb => adapter.cleanup(['main', 'other', 'absent'], cb));
+    await call<void>(cb => adapter.cleanup([mainId, otherId], cb));
 
     expect(requests).toEqual([
       expectReq('GET', '/api/collections/sync_history/records?perPage=500&page=1'),
       expectReq('GET', '/api/collections/sync_history/records?perPage=500&page=2'),
+      expectReq('GET', '/api/collections/sync_history/records/' + expiredMain.id),
       expectReq('DELETE', '/api/collections/sync_history/records/' + expiredMain.id),
+      expectReq('GET', '/api/collections/sync_history/records/' + otherExpired.id),
       expectReq('DELETE', '/api/collections/sync_history/records/' + otherExpired.id),
+      expectReq('GET', '/api/collections/sync_profiles/records/' + orphanId),
+      expectReq('GET', '/api/collections/sync_history/records/' + orphanStray.id),
       expectReq('DELETE', '/api/collections/sync_history/records/' + orphanStray.id),
+      expectReq('GET', '/api/collections/sync_history/records/' + lateExpired.id),
       expectReq('DELETE', '/api/collections/sync_history/records/' + lateExpired.id),
     ]);
     const remaining = db.sync_history.map(row => row.id);
@@ -697,5 +774,64 @@ describe('PocketBase REST adapter', () => {
     expect(fake.db.sync_profiles).toHaveLength(1);
     expect(fake.db.sync_history).toHaveLength(1);
     expect(await call<RecordData[]>(cb => fake.adapter.listHistory(profile.id, 50, cb))).toEqual([saved]);
+  });
+
+  it.each([null, {}, { id: '../wrong', profile: 'main', content_key: draft.key },
+    { id: 'h00000000000001', profile: 'another', content_key: draft.key },
+  ])('rejects a damaged history child both in list and lookup: %j', async child => {
+    const methods: string[] = [];
+    const http: typeof httpJson = (opts, cb) => {
+      methods.push(opts.method);
+      cb(null, { items: [child] } as any);
+    };
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).rejects.toMatchObject({ status: 0 });
+    await expect(call<void>(cb => adapter.deleteRecord('main', draft.key, cb))).rejects.toMatchObject({ status: 0 });
+    expect(methods).toEqual(['GET', 'GET']);
+  });
+
+  it('rejects a damaged profile page before requesting settings', async () => {
+    const http = vi.fn<typeof httpJson>((_opts, cb) => cb(null, { items: [null] } as any));
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<BackendState>(cb => adapter.getState(cb))).rejects.toMatchObject({ status: 0 });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not PATCH a damaged second lookup after a POST conflict', async () => {
+    const calls: string[] = [];
+    const http: typeof httpJson = (opts, cb) => {
+      calls.push(opts.method);
+      if (calls.length === 1) return cb(null, { items: [], page: 1, perPage: 1, totalItems: 0, totalPages: 0 } as any);
+      if (calls.length === 2) return cb({ status: 400, message: 'Conflict' });
+      return cb(null, { items: [null], page: 1, perPage: 1, totalItems: 1, totalPages: 1 } as any);
+    };
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<RecordData>(cb => adapter.putRecord(adapter.initialProfileId, draft.key, draft, cb))).rejects.toMatchObject({ status: 0 });
+    expect(calls).toEqual(['GET', 'POST', 'GET']);
+  });
+
+  it('reports lookup HTTP 404 rather than confirming a deletion', async () => {
+    const http = vi.fn<typeof httpJson>((_opts, cb) => cb({ status: 404, message: 'lookup failed' }));
+    const adapter = new PocketBaseAdapter(config, http);
+    await expect(call<void>(cb => adapter.deleteRecord(adapter.initialProfileId, draft.key, cb))).rejects.toMatchObject({ status: 404 });
+    expect(http.mock.calls.map(([opts]) => opts.method)).toEqual(['GET']);
+  });
+
+  it('does not delete a newer PATCH to the same id after receiving an older cleanup page', async () => {
+    const now = LIMITS.COMPLETED_RETENTION_MS + 100;
+    const fake = makeFake({ serverNow: now });
+    const profile = fake.adapter.initialProfileId;
+    const seeded = fake.seed('sync_history', historyRow(profile, draft.key, { completed: true, updated: new Date(99).toISOString() }));
+    let finish!: () => void;
+    const adapter = new PocketBaseAdapter(config, (opts, cb) => fake.http(opts, (err, data) => {
+      if (opts.url.endsWith('perPage=500&page=1')) finish = () => cb(err, data as any);
+      else cb(err, data as any);
+    }), () => now);
+    const cleaning = call<void>(cb => adapter.cleanup([profile], cb));
+    await call<RecordData>(cb => adapter.putRecord(profile, draft.key, { ...draft, time: 200 }, cb));
+    finish();
+    await cleaning;
+    expect(fake.db.sync_history).toMatchObject([{ id: seeded.id, time: 200 }]);
+    expect(await call<RecordData[]>(cb => adapter.listHistory(profile, 50, cb))).toMatchObject([{ time: 200 }]);
   });
 });

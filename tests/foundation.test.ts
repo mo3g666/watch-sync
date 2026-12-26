@@ -47,6 +47,7 @@ describe('config', () => {
       ACTIVE_PROFILE: 'lws_active_profile',
       DEVICE: 'lws_device',
       OUTBOX: 'lws_outbox',
+      DELETES: 'lws_deletes',
       MIRROR_PREFIX: 'lws_mirror_',
       SNAPSHOT_PREFIX: 'lws_snap_',
     });

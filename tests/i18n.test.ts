@@ -20,18 +20,18 @@ afterEach(() => {
 describe('i18n', () => {
   it('uses Russian for ru locales and English for all other languages', () => {
     expect(currentLanguage()).toBe('ru');
-    expect(t('row.title')).toBe('🍿 ПРОДОЛЖИТЬ ПРОСМОТР');
+    expect(t('row.title')).toBe('Продолжить просмотр');
 
     host.storage.set('language', 'ru-RU');
     expect(currentLanguage()).toBe('ru');
 
     host.storage.set('language', 'en');
     expect(currentLanguage()).toBe('en');
-    expect(t('row.title')).toBe('🍿 CONTINUE WATCHING');
+    expect(t('row.title')).toBe('Continue watching');
 
     host.storage.set('language', 'uk');
     expect(currentLanguage()).toBe('en');
-    expect(t('row.title')).toBe('🍿 CONTINUE WATCHING');
+    expect(t('row.title')).toBe('Continue watching');
 
     host.storage.set('language', 'de');
     expect(currentLanguage()).toBe('en');
@@ -70,7 +70,7 @@ describe('i18n', () => {
       onSelectError: msg => { errors.push(msg); },
     });
     row.refresh();
-    expect(host.interactionLines[0].opts.title).toBe('🍿 CONTINUE WATCHING');
+    expect(host.interactionLines[0].opts.title).toBe('Continue watching');
     host.interactionLines[0].onSelect?.({}, { lwsync: { id: '' } });
     expect(errors).toEqual(['record is damaged']);
   });

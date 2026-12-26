@@ -243,7 +243,14 @@ interface InputCall {
 
 export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   const storage = new Map<string, unknown>();
-  const storageGet = <T = unknown>(key: string, def?: T): T => storage.has(key) ? storage.get(key) as T : def as T;
+  const storageGet = <T = unknown>(key: string, def?: T): T => {
+    if (!storage.has(key)) return def as T;
+    const stored = storage.get(key);
+    // Lampa.Storage.get compares stored values like `value == 'true'`, which
+    // throws on null-prototype objects; mirror that coercion here.
+    if (stored !== null && typeof stored === 'object') void (stored == 'true');
+    return stored as T;
+  };
   const storageSet = (key: string, value: unknown): void => { storage.set(key, value); };
   const ajaxCalls: AjaxOptions[] = [];
   const noty: string[] = [];
@@ -277,6 +284,8 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   const activityListener = listener();
   const playerListener = listener();
   const timelineListener = listener();
+  const favoriteListener = listener();
+  const selectListener = listener();
   // Lampa 4.56 (lampa.mx/app.min.js), filename$1(): 'file_view', with '_' + profile.id only when CUB sync is enabled.
   const filename = 'file_view';
   const components: Record<string, unknown> = {};
@@ -333,7 +342,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     onUp?: () => void;
     onToggle?: () => void;
     constructor(
-      readonly opts: { title?: string; results?: unknown[]; noimage?: boolean; more?: boolean },
+      readonly opts: { title?: string; results?: unknown[]; noimage?: boolean; more?: boolean; cardClass?: (element: unknown, params: unknown) => any },
       readonly options?: unknown,
     ) {
       interactionLines.push(this);
@@ -349,6 +358,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
       this.renderCalls++;
       return this.element;
     }
+    toggle(): void {}
     destroy(): void { this.element.remove(); }
   }
 
@@ -357,6 +367,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     Listener: appListener,
     Timeline: timeline,
     Favorite: {
+      listener: favoriteListener,
       read: (...args: unknown[]): void => {
         favoriteReads.push(1);
         favoriteReadCalls.push(args);
@@ -385,7 +396,10 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
       },
     },
     Noty: { show: (msg: string) => { noty.push(msg); } },
-    Select: { show: (opts: SelectOptions) => { selectCalls.push(opts); } },
+    ContentRows: {
+      call(_screen?: string, _params?: unknown, _calls?: unknown): void {},
+    },
+    Select: { listener: selectListener, show: (opts: SelectOptions) => { selectCalls.push(opts); } },
     Input: {
       edit(opts: Record<string, any>, callback: (value: any) => void): void {
         inputCalls.push({ opts, callback });
@@ -406,11 +420,11 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     Controller: { toggle(name: string): void { controllerToggles.push(name); } },
   };
 
-  const sandboxGlobals = { Lampa, $, console, setTimeout, clearTimeout, setInterval, clearInterval, appready: appReady, window: {} };
+  const sandboxGlobals = { Lampa, $, console, setTimeout, clearTimeout, setInterval, clearInterval, appready: appReady, window: {}, lampa_settings: { account_sync: true } };
   sandboxGlobals.window = sandboxGlobals;
   const host = {
     Lampa, $, storage, storageGet, storageSet, ajaxCalls, noty, pushed, playerPlayCalls, selectCalls,
-    inputCalls, timelineUpdateCalls, interactionLines, layerVisibleCalls, controllerToggles,
+    inputCalls, timelineUpdateCalls, interactionLines, layerVisibleCalls, controllerToggles, selectListener,
     favoriteReads, favoriteReadCalls,
     settingsComponents, settingsParams, sandboxGlobals, emitTimelineUpdate,
     onAjax: (opts: AjaxOptions): void => opts.success(null),

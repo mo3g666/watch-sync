@@ -1,6 +1,6 @@
 import { KEYS } from './config';
 import { t } from './i18n';
-import type { Callback, HttpError, KeyValueStore, Profile, StorageAdapter } from './types';
+import type { BackendState, Callback, HttpError, KeyValueStore, Profile, StorageAdapter } from './types';
 
 export interface LoadResult {
   activeChanged: boolean;
@@ -55,26 +55,57 @@ export class ProfileManager {
   private defaultId: string | null = null;
   private activeId = '';
 
-  constructor(private readonly adapter: StorageAdapter, private readonly store: KeyValueStore) {
-    const stored = store.get<unknown>(KEYS.ACTIVE_PROFILE, '');
+  constructor(private readonly adapter: StorageAdapter, private readonly store: KeyValueStore,
+    private readonly onAuthoritativeProfiles?: (profiles: Profile[]) => void, restore = true) {
+    if (restore) this.restoreActive();
+  }
+
+  private restoreActive(): void {
+    const stored = this.store.get<unknown>(KEYS.ACTIVE_PROFILE, '');
     this.activeId = typeof stored === 'string' ? stored : '';
   }
 
   load(cb: Callback<LoadResult>): void {
-    this.adapter.getState((stateErr, state) => {
+    this.loadState(cb, true);
+  }
+
+  private loadState(cb: Callback<LoadResult>, allowBootstrap: boolean): void {
+    this.loadRequest<BackendState>(done => this.adapter.getState(done), (stateErr, state) => {
       if (stateErr) return cb(stateErr);
-      const loaded = state && Array.isArray(state.profiles) ? copyProfiles(state.profiles) : [];
+      if (!state || !Array.isArray(state.profiles) || state.profiles.some(profile => !profile || typeof profile.id !== 'string'
+        || !profile.id || typeof profile.createdAt !== 'number' || !isFinite(profile.createdAt))) {
+        return cb(localError(0, t('sync.profilesReadError')));
+      }
+      const loaded = copyProfiles(state.profiles);
+      try {
+        if (this.onAuthoritativeProfiles && (loaded.length > 0 || !this.adapter.createInitialProfile
+          || this.adapter.emptyHistoryAuthoritative === false)) this.onAuthoritativeProfiles(loaded);
+      }
+      catch {
+        this.profiles = [];
+        this.defaultId = null;
+        return cb(localError(0, t('profiles.activeSaveError')));
+      }
       if (loaded.length === 0) {
+        if (!allowBootstrap) return cb(localError(0, t('sync.profilesReadError')));
         const profile: Profile = {
           id: this.adapter.initialProfileId,
           name: t('profiles.defaultName'),
           avatar: 'a1',
           createdAt: Date.now(),
         };
-        this.adapter.putProfile(profile, putErr => {
+        if (this.adapter.createInitialProfile) {
+          return this.loadRequest<void>(done => this.adapter.createInitialProfile!(profile, done), err => {
+            if (err) return cb(err);
+            this.loadState(cb, false);
+          });
+        }
+        this.loadRequest<void>(done => this.adapter.putProfile(profile, done), putErr => {
           if (putErr) return cb(putErr);
-          this.adapter.setDefault(profile.id, defaultErr => {
+          this.loadRequest<void>(done => this.adapter.setDefault(profile.id, done), defaultErr => {
             if (defaultErr) return cb(defaultErr);
+            // PocketBase's created timestamp is server-assigned.
+            if (this.onAuthoritativeProfiles) return this.loadState(cb, false);
             this.finishLoad([profile], profile.id, false, cb);
           });
         });
@@ -83,7 +114,7 @@ export class ProfileManager {
       const currentDefault = state ? state.defaultProfileId : null;
       if (!hasProfile(loaded, currentDefault)) {
         const chosen = oldestProfile(loaded);
-        this.adapter.setDefault(chosen.id, repairErr => {
+        this.loadRequest<void>(done => this.adapter.setDefault(chosen.id, done), repairErr => {
           if (repairErr) return cb(repairErr);
           this.finishLoad(loaded, chosen.id, true, cb);
         });
@@ -91,6 +122,16 @@ export class ProfileManager {
       }
       this.finishLoad(loaded, currentDefault as string, false, cb);
     });
+  }
+
+  private loadRequest<T>(run: (done: Callback<T>) => void, cb: Callback<T>): void {
+    let finished = false;
+    const done: Callback<T> = (err, data) => {
+      if (finished) return;
+      finished = true;
+      cb(err, data);
+    };
+    try { run(done); } catch { done(localError(0, t('sync.profilesReadError'))); }
   }
 
   private finishLoad(loaded: Profile[], defaultId: string, defaultRepaired: boolean, cb: Callback<LoadResult>): void {
@@ -123,6 +164,8 @@ export class ProfileManager {
   resetProfileCache(): void {
     this.profiles = [];
     this.defaultId = null;
+    this.activeId = '';
+    this.restoreActive();
   }
 
   getDefaultId(): string | null {
@@ -192,6 +235,14 @@ export class ProfileManager {
       createdAt: existing.createdAt,
     };
     if (existing.updatedAt !== undefined) updated.updatedAt = existing.updatedAt;
+    if (this.adapter.renameProfile) {
+      return this.adapter.renameProfile(updated, err => {
+        if (err) return cb(err);
+        const current = this.indexOf(updated.id);
+        if (current !== -1 && this.profiles[current].createdAt === updated.createdAt) this.profiles[current] = updated;
+        cb(null);
+      });
+    }
     this.adapter.putProfile(updated, err => {
       if (err) return cb(err);
       const currentIndex = this.indexOf(updated.id);

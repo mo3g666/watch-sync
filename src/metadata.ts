@@ -65,7 +65,7 @@ function toNumber(value: unknown): number {
 
 function positiveNumber(value: unknown): number {
   const value2 = toNumber(value);
-  return value2 > 0 ? value2 : 0;
+  return value2 > 0 && value2 % 1 === 0 ? value2 : 0;
 }
 
 function tmdbImage(path: string): string | null {
@@ -135,6 +135,7 @@ export function detectEpisode(
   const origins = [d, a, c];
   let baseSeason = 0;
   let baseEpisode = 0;
+  let episodeOrigin: Record<string, any> | null = null;
   for (let i = 0; i < origins.length; i += 1) {
     const origin = origins[i];
     const season = positiveNumber(origin.season) || positiveNumber(origin.season_number);
@@ -142,6 +143,7 @@ export function detectEpisode(
     if (season > 0 || episode > 0) {
       baseSeason = season;
       baseEpisode = episode;
+      episodeOrigin = origin;
       break;
     }
   }
@@ -149,7 +151,7 @@ export function detectEpisode(
     return { season: baseSeason, episode: baseEpisode };
   }
 
-  const titles = [d.title, c.title, c.name, a.title, a.name];
+  const titles = episodeOrigin ? [episodeOrigin.title, episodeOrigin.name] : [d.title, c.title, c.name, a.title, a.name];
   for (let i = 0; i < titles.length; i += 1) {
     const title = typeof titles[i] === 'string' ? titles[i] as string : '';
     if (!title) continue;
@@ -158,7 +160,8 @@ export function detectEpisode(
       if (match) {
         const season = parseInt(match[1], 10);
         const episode = parseInt(match[2], 10);
-        if (season > 0 && episode > 0) return { season, episode };
+        if (season > 0 && episode > 0 && (!baseSeason || season === baseSeason)
+          && (!baseEpisode || episode === baseEpisode)) return { season, episode };
       }
     }
   }
@@ -288,7 +291,7 @@ export function isValidRecord(r: unknown): r is RecordData {
   if (typeof rec.key !== 'string' || rec.key.length === 0) return false;
   const id = rec.id;
   const idOk = (typeof id === 'string' && id.trim().length > 0)
-    || (typeof id === 'number' && isFinite(id));
+    || (typeof id === 'number' && isFinite(id) && id !== 0);
   if (!idOk) return false;
   if (!validTitle(rec.title)) return false;
   if (typeof rec.percent !== 'number' || !isFinite(rec.percent)) return false;
@@ -297,4 +300,44 @@ export function isValidRecord(r: unknown): r is RecordData {
   if (typeof rec.time !== 'number' || !isFinite(rec.time) || rec.time < 0) return false;
   if (typeof rec.updatedAt !== 'number' || !isFinite(rec.updatedAt) || rec.updatedAt <= 0) return false;
   return true;
+}
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value !== null && typeof value === 'object') {
+    const source = value as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
+    Object.keys(source).sort().forEach((name) => {
+      if (name === 'updatedAt' || name === 'pending' || name === 'started' || name === 'replacedEpisode') return;
+      result[name] = stableValue(source[name]);
+    });
+    return result;
+  }
+  return value;
+}
+
+/** Compares the record payload without the server timestamp or local flags. */
+export function recordFingerprint(record: unknown): string {
+  try { return JSON.stringify(stableValue(record)); } catch { return ''; }
+}
+
+/** Local mirror flags and arbitrary server/card fields never cross this boundary. */
+export function normalizeCloudRecord(raw: unknown): RecordData | null {
+  if (!isValidRecord(raw)) return null;
+  const { key, id, title, time, duration, percent, completed, updatedAt } = raw;
+  const img = raw.img ?? '', source = raw.source ?? 'tmdb', season = raw.season ?? 0, episode = raw.episode ?? 0;
+  const hash = raw.hash ?? '', component = raw.component ?? '', device = raw.device ?? '';
+  if ([img, source, hash, component, device].some(value => typeof value !== 'string')
+    || !source.trim() || [season, episode].some(value => typeof value !== 'number' || value < 0 || value % 1 !== 0)) return null;
+  const input = asRecord(raw.card);
+  let card: CompactCard | null = null;
+  if (pickId([input.id]) === String(id) && input.source === source && validTitle(input.title)) {
+    const clean: CompactCard = { id: input.id, source, title: input.title };
+    const text = ['name', 'original_title', 'original_name', 'poster_path', 'backdrop_path', 'release_date', 'first_air_date'] as const;
+    text.forEach(field => { if (typeof input[field] === 'string') clean[field] = input[field]; });
+    const numeric = ['number_of_seasons', 'vote_average'] as const;
+    numeric.forEach(field => { if (typeof input[field] === 'number' && isFinite(input[field])) clean[field] = input[field]; });
+    card = clean;
+  }
+  return { key, id, title, img, source, season, episode, time, duration, percent, completed, hash, component, card, updatedAt, device };
 }

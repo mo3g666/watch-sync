@@ -169,13 +169,13 @@ export function buildFavoriteHistory(records: Array<RecordData | MirrorRecord>):
   return { cards, history };
 }
 
-function readFavorite(store: KeyValueStore): Record<string, any> {
+function readFavorite(store: KeyValueStore): Record<string, any> | null {
   try {
     const raw = store.get<unknown>(FAVORITE_KEY, {});
-    if (!isPlainObject(raw)) return {};
+    if (!isPlainObject(raw)) return null;
     return cloneValue(raw) as Record<string, any>;
   } catch (error) {
-    return {};
+    return null;
   }
 }
 
@@ -211,6 +211,7 @@ export function applyProfileHistory(
   records: Array<RecordData | MirrorRecord>,
 ): void {
   const oldFavorite = readFavorite(store);
+  if (!oldFavorite) return;
   const favorite = cloneValue(oldFavorite) as Record<string, any>;
   const built = buildFavoriteHistory(records);
   const oldCards = Array.isArray(favorite.card) ? favorite.card : [];
