@@ -23,6 +23,26 @@ export interface MergeDeps {
   mirror: MirrorStore;
   outbox: Outbox;
   timeline: TimelineSink;
+  isDeleting?: (profileId: string, key: string) => boolean;
+}
+
+export interface ReconcileDeps {
+  profileId: string;
+  mirror: MirrorStore;
+  outbox: Outbox;
+}
+
+function hasOwn(target: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(target, key);
+}
+
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 export function mergeCloudRecords(records: RecordData[], deps: MergeDeps): { appliedKeys: string[] } {
@@ -30,6 +50,7 @@ export function mergeCloudRecords(records: RecordData[], deps: MergeDeps): { app
   for (let i = 0; i < records.length; i += 1) {
     const record = records[i];
     if (!isValidRecord(record)) continue;
+    if (deps.isDeleting && deps.isDeleting(deps.profileId, record.key)) continue;
     if (deps.outbox.get(deps.profileId, record.key)) continue;
     const existing = deps.mirror.get(record.key);
     if (existing && existing.started === true && record.completed) continue;
@@ -55,4 +76,28 @@ export function mergeCloudRecords(records: RecordData[], deps: MergeDeps): { app
     appliedKeys.push(record.key);
   }
   return { appliedKeys };
+}
+
+export function reconcileCloudRecords(records: RecordData[], deps: ReconcileDeps): { removedKeys: string[] } {
+  const cloudKeys: Record<string, boolean> = {};
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i] as unknown;
+    if (!record || typeof record !== 'object') continue;
+    const key = (record as Record<string, unknown>).key;
+    if (typeof key === 'string' && key.length > 0) setOwn(cloudKeys, key, true);
+  }
+
+  const mirrorRecords = deps.mirror.all();
+  const removedKeys: string[] = [];
+  const keys = Object.keys(mirrorRecords);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (hasOwn(cloudKeys, key)) continue;
+    const existing = mirrorRecords[key];
+    if (existing && existing.pending === true) continue;
+    if (deps.outbox.get(deps.profileId, key)) continue;
+    deps.mirror.remove(key);
+    removedKeys.push(key);
+  }
+  return { removedKeys };
 }

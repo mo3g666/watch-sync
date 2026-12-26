@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mergeCloudRecords } from '../src/merge';
+import { mergeCloudRecords, reconcileCloudRecords } from '../src/merge';
 import type { TimelineUpdateParams } from '../src/merge';
 import { MirrorStore } from '../src/mirror';
 import { Outbox } from '../src/outbox';
@@ -234,5 +234,80 @@ describe('mergeCloudRecords', () => {
     } finally {
       logged.mockRestore();
     }
+  });
+
+  it('skips a cloud record whose key has a pending deletion', () => {
+    const { deps, calls } = setup();
+    deps.isDeleting = (profileId: string, key: string) => profileId === 'p1' && key === 'film';
+
+    expect(mergeCloudRecords([rec('film', 200)], deps)).toEqual({ appliedKeys: [] });
+    expect(deps.mirror.get('film')).toBeNull();
+    expect(calls).toEqual([]);
+
+    expect(mergeCloudRecords([rec('film', 200), rec('other', 201)], deps)).toEqual({ appliedKeys: ['other'] });
+    expect(deps.mirror.get('film')).toBeNull();
+    expect(deps.mirror.get('other')).toEqual({ ...rec('other', 201), pending: false });
+  });
+});
+
+function reconcileSetup() {
+  createHost();
+  const store = lampaStore();
+  const profileId = 'p1';
+  return {
+    profileId,
+    mirror: new MirrorStore(store, profileId),
+    outbox: new Outbox(store),
+  };
+}
+
+describe('reconcileCloudRecords', () => {
+  it('removes mirror records absent from cloud and keeps cloud, pending and outbox-backed ones', () => {
+    const setup = reconcileSetup();
+    const { mirror, outbox, profileId } = setup;
+    mirror.put(rec('fresh', 500));
+    mirror.put(rec('stale', 100));
+    mirror.put({ ...rec('pendingLocal', 100), pending: true });
+    mirror.put(rec('queued', 100));
+    const { updatedAt, ...queuedDraft } = rec('queued', 100);
+    outbox.put(profileId, 'queued', queuedDraft);
+    outbox.put('p2', 'queuedOther', queuedDraft);
+    mirror.put(rec('queuedOther', 100));
+    mirror.put({ ...rec('completedStale', 50), completed: true, percent: 100 });
+
+    const result = reconcileCloudRecords([rec('fresh', 500)], {
+      profileId, mirror, outbox,
+    });
+
+    expect(result.removedKeys.sort()).toEqual(['completedStale', 'queuedOther', 'stale']);
+    expect(Object.keys(mirror.all()).sort()).toEqual(['fresh', 'pendingLocal', 'queued']);
+  });
+
+  it('removes all non-protected records when cloud returns an empty list', () => {
+    const { mirror, outbox, profileId } = reconcileSetup();
+    mirror.put(rec('stale', 100));
+    mirror.put({ ...rec('pendingLocal', 100), pending: true });
+
+    expect(reconcileCloudRecords([], { profileId, mirror, outbox }).removedKeys).toEqual(['stale']);
+    expect(Object.keys(mirror.all())).toEqual(['pendingLocal']);
+  });
+
+  it('counts an invalid cloud record with a valid key as present', () => {
+    const { mirror, outbox, profileId } = reconcileSetup();
+    mirror.put(rec('film', 100));
+    const invalid = { ...rec('film', 200), title: 'Без названия' };
+
+    expect(reconcileCloudRecords([invalid], { profileId, mirror, outbox }).removedKeys).toEqual([]);
+    expect(mirror.get('film')).not.toBeNull();
+  });
+
+  it('handles prototype-named cloud and mirror keys safely', () => {
+    const { mirror, outbox, profileId } = reconcileSetup();
+    mirror.put(rec('__proto__', 100));
+    const cloud = rec('__proto__', 200);
+
+    expect(() => reconcileCloudRecords([cloud], { profileId, mirror, outbox })).not.toThrow();
+    expect(mirror.get('__proto__')).not.toBeNull();
+    expect(({} as any).key).toBeUndefined();
   });
 });
