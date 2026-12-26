@@ -26,7 +26,7 @@ export interface FavoriteCard {
   id: string | number;
   source: string;
   title: string;
-  name: string;
+  name?: string;
 }
 
 export interface FavoriteHistory {
@@ -107,12 +107,18 @@ function buildHistoryCard(record: Record<string, any>, id: string | number): Fav
   card.id = id;
   card.source = pickText([sourceCard.source, record.source]) || 'tmdb';
   card.title = title;
-  card.name = pickText([sourceCard.name]) || title;
 
   const season = Number(record.season);
   const episode = Number(record.episode);
   const isTv = !!sourceCard.original_name || season > 0 || episode > 0;
-  if (isTv) card.original_name = pickText([sourceCard.original_name]) || title;
+  if (isTv) {
+    card.name = pickText([sourceCard.name]) || title;
+    card.original_name = pickText([sourceCard.original_name]) || title;
+  } else {
+    // Lampa's "Favorites" folders classify cards with `name` as TV shows.
+    delete card.name;
+    delete card.original_name;
+  }
 
   const poster: unknown = card.poster_path;
   if (!isValidPoster(poster)) {

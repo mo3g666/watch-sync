@@ -38,15 +38,54 @@ export function isValidFavoriteData(value: unknown): value is FavoriteData {
 
 export function favoriteCardFromEvent(card: unknown): CompactCard | null {
   if (!object(card) || !validId(card.id)) return null;
+  const raw = card as Record<string, unknown>;
+  const season = Number(raw.season) || Number(raw.season_number);
+  const episode = Number(raw.episode) || Number(raw.episode_number);
+  const isTv = (typeof raw.name === 'string' && raw.name.trim().length > 0)
+    || (typeof raw.original_name === 'string' && raw.original_name.trim().length > 0)
+    || (isFinite(season) && season > 0) || (isFinite(episode) && episode > 0)
+    || (typeof raw.first_air_date === 'string' && raw.first_air_date.trim().length > 0)
+    || (typeof raw.number_of_seasons === 'number' && isFinite(raw.number_of_seasons) && raw.number_of_seasons > 0);
   const snapshot = compactCard(card, { id: String(card.id), source: '', title: '' });
   if (!snapshot) return null;
   snapshot.id = card.id;
+  if (!isTv) {
+    // Lampa treats a card with `name` as a TV show (Utils.filterCardsByType).
+    delete snapshot.name;
+    delete snapshot.original_name;
+  } else {
+    if (!snapshot.name) snapshot.name = snapshot.title;
+    if (!snapshot.original_name) snapshot.original_name = snapshot.name || snapshot.title;
+  }
   if (typeof card.img === 'string' && card.img) snapshot.img = card.img;
   return snapshot;
 }
 
 export function favoriteCardFromRecord(record: RecordData): CompactCard | null {
-  return favoriteCardFromEvent({ id: record.id, source: record.source, title: record.title, img: record.img, ...record.card });
+  const source = object(record.card) ? record.card as Record<string, unknown> : {};
+  const season = Number(record.season);
+  const episode = Number(record.episode);
+  const isTv = (typeof source.original_name === 'string' && source.original_name.trim().length > 0)
+    || (isFinite(season) && season > 0) || (isFinite(episode) && episode > 0)
+    || (typeof source.first_air_date === 'string' && source.first_air_date.trim().length > 0)
+    || (typeof source.number_of_seasons === 'number' && isFinite(source.number_of_seasons) && source.number_of_seasons > 0);
+  const snapshot = favoriteCardFromEvent({
+    ...source,
+    id: record.id,
+    source: record.source,
+    title: record.title,
+    img: record.img,
+    ...(isTv ? {} : { name: undefined, original_name: undefined, first_air_date: undefined, number_of_seasons: undefined, season: 0, episode: 0 }),
+  });
+  if (!snapshot) return null;
+  if (!isTv) {
+    delete snapshot.name;
+    delete snapshot.original_name;
+  } else {
+    if (!snapshot.name) snapshot.name = snapshot.title;
+    if (!snapshot.original_name) snapshot.original_name = snapshot.name || snapshot.title;
+  }
+  return snapshot;
 }
 
 export function favoriteFingerprint(record: FavoriteDraft | FavoriteData): string {

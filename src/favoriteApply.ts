@@ -31,7 +31,8 @@ export function buildFavoriteState(oldFavorite: Record<string, any>, records: Fa
     if (seen[entry]) return;
     seen[entry] = true;
     if (!incoming[record.key]) {
-      const card = { ...record.card, name: record.card.name || record.card.title };
+      const card = { ...record.card } as FavoriteCard;
+      if (!card.title && card.name) card.title = card.name;
       // Preserve id type for native arrays we do not manage.
       if (referenced[record.key] && existing[record.key]) card.id = existing[record.key].id;
       incoming[record.key] = existing[record.key] ? mergeCard(existing[record.key], card) : card;

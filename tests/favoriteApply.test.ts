@@ -31,3 +31,20 @@ it.each([undefined, 'corrupt'])('repairs missing or corrupt favorite (%s) and re
   expect(host.storageGet('favorite')).toMatchObject({ card: [{ id: 1 }], book: [1], like: [], wath: [], history: [] });
   expect(read.mock.calls).toEqual([[true]]);
 });
+
+it('keeps movie cards without name in every favorite category and TV cards with name', () => {
+  const host = createHost();
+  const records: FavoriteData[] = [
+    { key: '1', category: 'book', updatedAt: 30, device: 'd', card: { id: 1, title: 'Movie', source: 'tmdb' } },
+    { key: '2', category: 'like', updatedAt: 31, device: 'd', card: { id: 2, title: 'Cartoon', source: 'tmdb' } },
+    { key: '3', category: 'wath', updatedAt: 32, device: 'd', card: { id: 3, title: 'Movie later', source: 'tmdb' } },
+    { key: '4', category: 'like', updatedAt: 33, device: 'd', card: { id: 4, title: 'Show', name: 'Show', original_name: 'Show', source: 'tmdb' } },
+  ];
+  applyProfileFavorites(lampaStore(), records);
+  const cards = host.storageGet<any>('favorite').card;
+  const byId = (id: number) => cards.find((card: any) => card.id === id);
+  expect('name' in byId(1)).toBe(false);
+  expect('name' in byId(2)).toBe(false);
+  expect('name' in byId(3)).toBe(false);
+  expect(byId(4).name).toBe('Show');
+});

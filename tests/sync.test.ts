@@ -654,8 +654,9 @@ describe('SyncEngine', () => {
     expect(favorite.card.map((card: any) => card.id)).toEqual(['like-1', 'newer', 'older']);
     expect(favorite.like).toEqual(['like-1']);
     expect(favorite.card.find((card: any) => card.id === 'newer')).toMatchObject({
-      id: 'newer', source: 'tmdb', title: 'Newer', name: 'Newer', img: '/film.jpg',
+      id: 'newer', source: 'tmdb', title: 'Newer', img: '/film.jpg',
     });
+    expect('name' in favorite.card.find((card: any) => card.id === 'newer')).toBe(false);
     expect(host.favoriteReads.length).toBeGreaterThan(0);
   });
 

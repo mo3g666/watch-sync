@@ -56,10 +56,10 @@ describe('lampaHistory', () => {
       id: 'B',
       source: 'tmdb',
       title: 'Film B',
-      name: 'Film B',
       poster_path: '/p-B.jpg',
       img: '/img-B.jpg',
     });
+    expect('name' in favorite.card[0]).toBe(false);
     expect(host.favoriteReads).toHaveLength(1);
     expect(host.favoriteReadCalls).toEqual([[true]]);
   });
@@ -140,11 +140,11 @@ describe('lampaHistory', () => {
     expect(favorite.card[0]).toMatchObject({
       id: 'film',
       title: 'Fresh title',
-      name: 'Card name',
       poster_path: '/fresh.jpg',
       img: '/fresh.jpg',
       overview: 'keep me',
     });
+    expect('name' in favorite.card[0]).toBe(false);
   });
 
   it('keeps only valid poster paths and falls back to img', () => {
@@ -210,6 +210,7 @@ describe('lampaHistory', () => {
     expect(built.cards[1].original_name).toBe('Original series');
     expect(built.cards[2].original_name).toBe('Episode show');
     expect('original_name' in built.cards[3]).toBe(false);
+    expect('name' in built.cards[3]).toBe(false);
   });
 
   it('refreshes Lampa through silent Favorite.read(true) and never emits state:changed favorite read', () => {
