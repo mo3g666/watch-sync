@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAdapter } from '../src/adapters';
 import { FirebaseAdapter } from '../src/adapters/firebase';
 import { LIMITS } from '../src/config';
+import { Deletions } from '../src/deletions';
 import { ProfileManager } from '../src/profiles';
 import { lampaStore } from '../src/storage';
 import { createHost } from './helpers/host';
@@ -77,11 +78,20 @@ function makeFresh({ tree = {}, serverNow = 10000, indexed = true, echoTimestamp
           }
           break;
         }
-        case 'PUT':
+        case 'PUT': {
+          if (opts.headers?.['If-Match'] && opts.headers['If-Match'] !== 'null_etag' && opts.headers['If-Match'] !== JSON.stringify(result)) {
+            failure = { status: 412, message: 'Precondition failed' };
+            break;
+          }
+          if (opts.headers?.['If-Match'] === 'null_etag' && result !== null) {
+            failure = { status: 412, message: 'Precondition failed' };
+            break;
+          }
           result = resolveTimestamps(opts.data);
           write(parts, result);
           if (!echoTimestamp) result = opts.data;
           break;
+        }
         case 'PATCH':
           if (!dictionary(opts.data)) throw new Error('Bad PATCH payload');
           for (const [key, value] of Object.entries(opts.data)) write([...parts, ...key.split('/')], resolveTimestamps(value));
@@ -321,6 +331,106 @@ describe('Firebase REST adapter', () => {
     finish();
     await cleaning;
     expect(await call<RecordData[]>(cb => adapter.listHistory('main', 50, cb))).toMatchObject([{ time: 200 }]);
+  });
+
+  it('rejects a profile rename recreated after the control GET', async () => {
+    createHost();
+    const profiles = { main: { id: 'main', name: 'Old', avatar: 'a1', createdAt: 1 } };
+    const tree = { profiles, meta: { default: 'main' } };
+    const original = JSON.stringify(profiles.main);
+    const fake = makeFresh({ tree });
+    let controlGets = 0;
+    let putTag = '';
+    const adapter = new FirebaseAdapter(config, (opts, cb) => {
+      const path = new URL(opts.url).pathname;
+      if (opts.method === 'GET' && path.endsWith('/profiles/main.json')) {
+        controlGets += 1;
+        fake.http(opts, (err, data) => {
+          if (controlGets === 1) profiles.main = { ...profiles.main, name: 'Restored', createdAt: 2 };
+          cb(err, data as any);
+        });
+        return;
+      }
+      if (opts.method === 'PUT') putTag = opts.headers?.['If-Match'] || '';
+      fake.http(opts, cb);
+    }, () => 10000);
+    const manager = new ProfileManager(adapter, lampaStore());
+    await call(cb => manager.load(cb));
+    await expect(call<void>(cb => manager.rename('main', 'Stale', cb))).rejects.toMatchObject({ status: 412 });
+    expect(putTag).toBe(original);
+    expect(profiles.main).toMatchObject({ name: 'Restored', createdAt: 2 });
+  });
+
+  it('keeps the original DELETE ETag after a 412 caused by a normalized-away field', async () => {
+    createHost();
+    const deletions = new Deletions(lampaStore());
+    const entry = { profileId: 'main', key: draft.key, space: 'space-delete' };
+    deletions.add(entry.profileId, entry.key, entry.space);
+    const intent = deletions.get(entry.profileId, entry.key, entry.space)!;
+    const tree = {
+      profiles: { main: { id: 'main', name: 'A', avatar: 'a1', createdAt: 1 } },
+      history: { main: { [draft.key]: { ...draft, updatedAt: 100, ignoredField: 1 } } },
+    };
+    const originalTag = JSON.stringify(tree.history.main[draft.key]);
+    const fake = makeFresh({ tree });
+    const deleteTags: string[] = [];
+    const adapter = new FirebaseAdapter(config, (opts, cb) => {
+      if (opts.method === 'DELETE') {
+        deleteTags.push(opts.headers?.['If-Match'] || '');
+        if (deleteTags.length === 1) {
+          (tree.history.main[draft.key] as Record<string, unknown>).ignoredField = 2;
+          cb({ status: 412, message: 'HTTP 412' });
+          return;
+        }
+      }
+      fake.http(opts, cb);
+    }, () => 10000);
+    const guard = {
+      createdAt: 1,
+      current: () => true,
+      applied: () => {},
+      prepareDelete: (version: string) => deletions.prepareDelete(entry, intent, version),
+    };
+    await expect(call<void>(cb => adapter.deleteRecord('main', draft.key, cb, guard))).rejects.toMatchObject({ status: 412 });
+    await call<void>(cb => adapter.deleteRecord('main', draft.key, cb, guard));
+    expect(deleteTags).toEqual([originalTag]);
+    expect(tree.history.main[draft.key]).toMatchObject({ time: 100, ignoredField: 2 });
+  });
+
+  it('sends a guarded PUT with the record ETag and returns the winner on 412', async () => {
+    createHost();
+    const draftKey = draft.key;
+    const makeTree = (time: number, ignored: number) => ({
+      profiles: { main: { id: 'main', name: 'A', avatar: 'a1', createdAt: 1 } },
+      history: { main: { [draftKey]: { ...draft, time, updatedAt: 50, ignoredField: ignored } } },
+    });
+    const tree = makeTree(100, 1);
+    const initialTag = JSON.stringify(tree.history.main[draftKey]);
+    const fake = makeFresh({ tree });
+    const putTags: Array<string | undefined> = [];
+    let applied = 0;
+    const adapter = new FirebaseAdapter(config, (opts, cb) => {
+      if (opts.method === 'PUT') putTags.push(opts.headers?.['If-Match']);
+      fake.http(opts, cb);
+    }, () => 10000);
+    const guard = { createdAt: 1, current: () => true, applied: () => { applied += 1; }, preparePut: () => 'send' as const };
+    const saved = await call<RecordData>(cb => adapter.putRecord('main', draftKey, { ...draft, time: 200 }, cb, guard));
+    expect(saved.time).toBe(200);
+    expect(putTags).toEqual([initialTag]);
+    expect(applied).toBe(1);
+
+    const racedTree = makeTree(100, 3);
+    const racedFake = makeFresh({ tree: racedTree });
+    const raced = new FirebaseAdapter(config, (opts, cb) => {
+      if (opts.method === 'PUT') racedTree.history.main[draftKey] = { ...draft, time: 300, updatedAt: 500, ignoredField: 4 };
+      racedFake.http(opts, cb);
+    }, () => 10000);
+    let racedApplied = 0;
+    const racedGuard = { createdAt: 1, current: () => true, applied: () => { racedApplied += 1; }, preparePut: () => 'send' as const };
+    const winner = await call<RecordData>(cb => raced.putRecord('main', draftKey, { ...draft, time: 200 }, cb, racedGuard));
+    expect(winner.time).toBe(300);
+    expect(racedTree.history.main[draftKey]).toMatchObject({ time: 300, ignoredField: 4 });
+    expect(racedApplied).toBe(0);
   });
 
   it.each(['changed', 'no ETag', 'restored profile', 'unchanged'])('uses conditional cleanup for %s', async mode => {

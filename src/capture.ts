@@ -73,7 +73,7 @@ export class Capture {
     this.hookPlay();
   }
 
-  handlePlayerStart(data: any, ready = false): void {
+  handlePlayerStart(data: any, ready = false, preliminary = false): void {
     if (ready && this.rejectReady) return;
     if (!ready) {
       this.rejectReady = false;
@@ -97,7 +97,7 @@ export class Capture {
       }
     }
     this.session = { profileId, space, since: this.session ? this.session.since : Date.now(), meta };
-    if (meta) this.markCompletedSeriesStarted(this.session, meta);
+    if (meta && !preliminary) this.markCompletedSeriesStarted(this.session, meta);
   }
 
   private markCompletedSeriesStarted(session: Playback, meta: PlayMeta): void {
@@ -238,7 +238,7 @@ export class Capture {
     const play = player.play;
     const capture = this;
     player.play = function (this: unknown, data: any) {
-      if (hasPlayData(data?.playdata || data)) capture.handlePlayerStart(data);
+      if (hasPlayData(data?.playdata || data)) capture.handlePlayerStart(data, false, true);
       return play.apply(this, arguments);
     };
   }

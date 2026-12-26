@@ -1,7 +1,7 @@
 import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
-import { normalizeCloudRecord } from '../metadata';
+import { normalizeCloudRecord, recordFingerprint } from '../metadata';
 import type { AdapterConfig, BackendState, Callback, CleanupGate, CompactCard, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 interface PocketBaseList<T> {
@@ -376,31 +376,56 @@ export class PocketBaseAdapter implements StorageAdapter {
   putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void {
     const payload = historyPayload(profileId, key, record);
     if (guard && !guard.current()) return cb(staleMutation);
-    this.findHistory(profileId, key, (err, existing) => {
+    const sent = recordFingerprint(record);
+    const finishDecision = (existing: PocketBaseHistory | null, decision: 'send' | 'applied' | 'superseded' | 'blocked',
+      done: () => void): void => {
+      if (decision === 'blocked') return cb(staleMutation);
+      if (decision === 'applied' || decision === 'superseded') {
+        const current = existing ? historyFromRecord(existing) : null;
+        if (!current) return cb(staleMutation);
+        if (decision === 'applied' && guard) guard.applied();
+        return cb(null, current);
+      }
+      done();
+    };
+    const decide = (existing: PocketBaseHistory | null, decideThen: (decision: 'send' | 'applied' | 'superseded' | 'blocked') => void): void => {
+      if (!guard) return decideThen('send');
+      const current = existing ? historyFromRecord(existing) : null;
+      if (existing && !current) return cb(invalidResponse);
+      const version = existing && current ? JSON.stringify([existing.id, existing.updated, recordFingerprint(current)]) : 'absent';
+      let decision: 'send' | 'applied' | 'superseded' | 'blocked' = 'send';
+      try { decision = guard.preparePut ? guard.preparePut(version, sent) : 'send'; }
+      catch { decision = 'blocked'; }
+      decideThen(decision);
+    };
+    this.findHistory(profileId, key, (err, found) => {
       if (err) return cb(err);
+      const existing = found || null;
       this.checkProfile(profileId, guard, profileErr => {
         if (profileErr) return cb(profileErr);
-        if (existing) return this.patchHistory(existing.id, payload, cb, guard);
-        if (guard && !guard.current()) return cb(staleMutation);
-        this.request<PocketBaseHistory>('POST', 'sync_history/records', (postErr, saved) => {
-          if (!postErr) {
-            if (guard) guard.applied();
-            if (!validHistory(saved, profileId, key)) return cb(invalidResponse);
-            const parsed = historyFromRecord(saved);
-            if (!parsed) return cb(invalidResponse);
-            return cb(null, parsed);
-          }
-          if (postErr.status !== 400) return cb(postErr);
+        decide(existing, decision => finishDecision(existing, decision, () => {
           if (guard && !guard.current()) return cb(staleMutation);
-          this.findHistory(profileId, key, (retryErr, raced) => {
-            if (retryErr) return cb(retryErr);
-            if (!raced) return cb(postErr);
-            this.checkProfile(profileId, guard, checkErr => {
-              if (checkErr) return cb(checkErr);
-              this.patchHistory(raced.id, payload, cb, guard);
+          if (existing) return this.patchHistory(existing.id, payload, cb, guard);
+          this.request<PocketBaseHistory>('POST', 'sync_history/records', (postErr, saved) => {
+            if (!postErr) {
+              if (guard) guard.applied();
+              if (!validHistory(saved, profileId, key)) return cb(invalidResponse);
+              const parsed = historyFromRecord(saved);
+              if (!parsed) return cb(invalidResponse);
+              return cb(null, parsed);
+            }
+            if (postErr.status !== 400) return cb(postErr);
+            if (guard && !guard.current()) return cb(staleMutation);
+            this.findHistory(profileId, key, (retryErr, raced) => {
+              if (retryErr) return cb(retryErr);
+              if (!raced) return cb(postErr);
+              decide(raced, raceDecision => finishDecision(raced, raceDecision, () => {
+                if (guard && !guard.current()) return cb(staleMutation);
+                this.patchHistory(raced.id, payload, cb, guard);
+              }));
             });
-          });
-        }, payload, !!guard);
+          }, payload, !!guard);
+        }));
       });
     });
   }

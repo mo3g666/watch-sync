@@ -31,6 +31,7 @@ export interface SyncDeps {
   canReplay?: (profileId: string) => boolean;
   canPublish?: (profileId: string) => boolean;
   onHistoryLoaded?: (profileId: string) => void;
+  revokePublish?: (profileId: string) => void;
   onProfileCleaned?: (profileId: string) => void;
   getIncarnation?: (space: string, profileId: string) => number | undefined;
   outboxForSpace?: (space: string) => Outbox;
@@ -175,7 +176,7 @@ export class SyncEngine {
       // Keep unfinished local work for the next pull if a storage operation throws.
       while (this.pendingRemovals.length > 0) {
         const id = this.pendingRemovals[0];
-        if (profileIds.indexOf(id) === -1) this.cleanupLocalProfile(id);
+        if (profileIds.indexOf(id) === -1 && !this.cleanupLocalProfile(id)) break;
         this.pendingRemovals.shift();
       }
       const pending = this.pendingTimelineLoad;
@@ -322,6 +323,10 @@ export class SyncEngine {
       };
       const guard = this.mutationGuard(origin, profile, () => deps.outbox.getEntry(profileId, key)?.id === sent.id
         && !deps.deletions.has(profileId, key, space), confirm);
+      guard.preparePut = (version: string, content: string) => {
+        try { return originOutbox.preparePut(profileId, key, sent.id!, version, content); }
+        catch { return 'blocked'; }
+      };
       this.runSlot<RecordData>(origin, done => {
         if (deps.adapter.guardedHistory) deps.adapter.putRecord(profileId, key, sent.record, done, guard);
         else deps.adapter.putRecord(profileId, key, sent.record, done);
@@ -376,8 +381,15 @@ export class SyncEngine {
     return true;
   }
 
-  cleanupLocalProfile(id: string): void {
+  cleanupLocalProfile(id: string): boolean {
     const space = this.space();
+    if (this.deps.revokePublish) {
+      try { this.deps.revokePublish(id); }
+      catch (error) {
+        log('Warning: refusing to clean a profile without revoking publication', error);
+        return false;
+      }
+    }
     const prefix = space + JSON.stringify([id]).slice(0, -1) + ',';
     Object.keys(this.putAcks).forEach(token => { if (token.indexOf(prefix) === 0) delete this.putAcks[token]; });
     this.deps.outbox.removeProfile(id);
@@ -385,6 +397,7 @@ export class SyncEngine {
     deleteTimelineSnapshot(this.deps.store, id);
     this.deps.deletions.removeProfile(id, space);
     if (this.deps.onProfileCleaned) this.deps.onProfileCleaned(id);
+    return true;
   }
 
   private runPullStep(version: number, step: () => void): void {

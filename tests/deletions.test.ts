@@ -43,6 +43,35 @@ describe('Deletions', () => {
       expect(Array.from(host.storage.keys()).filter(key => key.startsWith('lws_ack_'))).toEqual([]);
     } finally { clock.mockRestore(); }
   });
+  it('does not accept an old same-time ack for a new intent after restart', () => {
+    const host = createHost();
+    const store = lampaStore();
+    const entry = { profileId: 'p1', key: 'film', space: 'space-a' };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(2000);
+    try {
+      const before = new Deletions(store);
+      before.add(entry.profileId, entry.key, entry.space);
+      const old = before.get(entry.profileId, entry.key, entry.space)!;
+      before.acknowledge(entry, old);
+      const ackKey = 'lws_ack_' + entry.space + JSON.stringify([entry.profileId, entry.key]);
+      expect(host.storageGet(ackKey)).toBe(old.id);
+      const remove = vi.spyOn(store, 'remove').mockImplementation(() => { throw Error('quota'); });
+      before.removeProfile(entry.profileId, entry.space);
+      expect(host.storageGet(ackKey)).toBe(old.id);
+
+      const after = new Deletions(store);
+      after.add(entry.profileId, entry.key, entry.space);
+      const fresh = after.get(entry.profileId, entry.key, entry.space)!;
+      expect(fresh.stamp).toBe(old.stamp);
+      expect(fresh.id).not.toBe(old.id);
+      expect(host.storageGet(ackKey)).toBe(old.id);
+      expect(after.isAcknowledged(entry, fresh)).toBe(false);
+      remove.mockRestore();
+      after.removeProfile(entry.profileId, entry.space);
+      expect(Array.from(host.storage.keys()).filter(key => key.startsWith('lws_ack_'))).toEqual([]);
+    } finally { clock.mockRestore(); }
+  });
+
   it('adds, checks and removes space-scoped pending deletions persisted in lws_deletes', () => {
     createHost();
     const store = lampaStore();

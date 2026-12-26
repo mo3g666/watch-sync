@@ -9,13 +9,19 @@ export interface OutboxEntry {
   id?: string;
 }
 
+type StoredAttempt = { id: string; base: string; sent: string };
 type StoredDraft = RecordDraft & { lwsIntentId?: string };
 type OutboxTree = Record<string, Record<string, StoredDraft>>;
 
 export const PUT_ACK_PREFIX = 'lws_put_ack_';
+export const PUT_ATTEMPT_PREFIX = 'lws_put_attempt_';
 
 function ackKey(profileId: string): string {
   return PUT_ACK_PREFIX + profileId;
+}
+
+function attemptKey(profileId: string, key: string): string {
+  return PUT_ATTEMPT_PREFIX + JSON.stringify([profileId, key]);
 }
 
 function hasOwn(target: Record<string, unknown>, key: string): boolean {
@@ -108,6 +114,25 @@ export class Outbox {
     return { profileId, key, record, id: lwsIntentId };
   }
 
+  /** Remembers the remote version a PUT started from, so an unknown outcome
+   * cannot be blindly replayed over a record changed by another client. */
+  preparePut(profileId: string, key: string, id: string, version: string, content: string): 'send' | 'applied' | 'superseded' | 'blocked' {
+    if (!isValidText(profileId) || !isValidText(key) || !isValidText(id)) return 'blocked';
+    if (typeof version !== 'string' || typeof content !== 'string') return 'blocked';
+    const entry = this.getEntry(profileId, key);
+    if (!entry || entry.id !== id) return 'blocked';
+    const path = attemptKey(profileId, key);
+    const raw = this.store.get<unknown>(path, null);
+    const previous = isPlainObject(raw) ? raw : null;
+    if (previous && previous.id === id && typeof previous.base === 'string' && typeof previous.sent === 'string') {
+      if (previous.sent === content) return 'applied';
+      if (previous.base === version) return 'send';
+      return 'superseded';
+    }
+    this.store.set(path, { id, base: version, sent: content });
+    return 'send';
+  }
+
   put(profileId: string, key: string, record: RecordDraft, id = newIntentId()): void {
     if (!isValidText(profileId) || !isValidText(key) || !isPlainObject(record)) return;
     const tree = this.read();
@@ -116,6 +141,7 @@ export class Outbox {
     setOwn(tree, profileId, branch);
     this.write(tree);
     this.clearAck(profileId, key, id);
+    try { this.store.remove(attemptKey(profileId, key)); } catch { /* Identity prevents a stale match. */ }
   }
 
   acknowledge(entry: OutboxEntry): void {
@@ -152,13 +178,16 @@ export class Outbox {
     if (Object.keys(branch).length === 0) delete tree[profileId];
     this.write(tree);
     this.clearAck(profileId, key);
+    try { this.store.remove(attemptKey(profileId, key)); } catch { /* Identity prevents a stale match. */ }
   }
 
   removeProfile(profileId: string): void {
     if (!isValidText(profileId)) return;
     const tree = this.read();
+    const keys = hasOwn(tree, profileId) ? Object.keys(tree[profileId]) : [];
     if (hasOwn(tree, profileId)) delete tree[profileId];
     this.write(tree);
     this.store.remove(ackKey(profileId));
+    keys.forEach(key => { try { this.store.remove(attemptKey(profileId, key)); } catch { /* Identity prevents a stale match. */ } });
   }
 }

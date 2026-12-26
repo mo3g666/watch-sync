@@ -136,7 +136,7 @@ Select **PocketBase** in Lampa, enter the root HTTPS proxy URL and the key. Do n
 - The local mirror stores the active profile’s records, so the “Continue watching” row and history work without a network connection.
 - Lampa’s `Timeline` and “History” bookmarks are rebuilt from the active profile’s cloud/mirror records.
 - Clicking a card resumes playback from the saved timecode, season and episode.
-- Removing a title is queued locally and sent as a cloud deletion with the same retry timer as progress uploads; on the next poll other devices drop records that are no longer in the cloud while keeping their pending changes.
+- Removing a title is queued locally and sent as a cloud deletion with the same retry timer as progress uploads; on the next poll with an authoritative history snapshot (see Limitations), other devices drop records that are no longer in the cloud while keeping their pending changes.
 
 ## Development
 

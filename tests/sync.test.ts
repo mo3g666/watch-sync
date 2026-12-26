@@ -8,6 +8,7 @@ import { snapshotKey } from '../src/snapshots';
 import { connectionFingerprint } from '../src/space';
 import { lampaStore } from '../src/storage';
 import { SyncEngine } from '../src/sync';
+import type { SyncDeps } from '../src/sync';
 import type { Callback, RecordData } from '../src/types';
 import { FakeAdapter } from './helpers/fakeAdapter';
 import { createHost } from './helpers/host';
@@ -26,7 +27,7 @@ function record(key: string, updatedAt = 200): RecordData {
   };
 }
 
-function setup(activeId = 'main') {
+function setup(activeId = 'main', extra: Partial<SyncDeps> = {}) {
   const host = createHost();
   const store = lampaStore();
   store.set(KEYS.URL, 'https://storage.example');
@@ -55,7 +56,7 @@ function setup(activeId = 'main') {
   const engine = new SyncEngine({
     adapter, profiles, outbox, deletions, store, mirrorFor, getConfig,
     isPlayerOpen: host.Lampa.Player.opened, notify: host.Lampa.Noty.show, onChange, onProfileFallback,
-    now: () => now, setTimer, clearTimer,
+    now: () => now, setTimer, clearTimer, ...extra,
   });
 
   function fire(ms: number, elapsed = ms): void {
@@ -862,6 +863,18 @@ describe('SyncEngine', () => {
     engine.refresh(true);
 
     expect(mirrorFor('main').get('stale')).not.toBeNull();
+  });
+
+  it('does not start local cleanup when publication cannot be revoked first', () => {
+    const revokePublish = vi.fn(() => { throw Error('quota'); });
+    const { engine, outbox, store, enqueue, mirrorFor } = setup('main', { revokePublish });
+    enqueue('p2', 'film');
+    store.set(snapshotKey('file_view', 'p2'), secondViews);
+    expect(engine.cleanupLocalProfile('p2')).toBe(false);
+    expect(revokePublish).toHaveBeenCalledWith('p2');
+    expect(outbox.get('p2', 'film')).not.toBeNull();
+    expect(mirrorFor('p2').get('film')).not.toBeNull();
+    expect(store.get(snapshotKey('file_view', 'p2'), null)).toEqual(secondViews);
   });
 
   it('clears pending deletions for a cleaned profile only', () => {

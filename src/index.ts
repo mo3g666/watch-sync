@@ -10,7 +10,7 @@ import { t } from './i18n';
 import type { HttpRequestOptions } from './http';
 import { log, notify } from './log';
 import { MirrorStore } from './mirror';
-import { Outbox, PUT_ACK_PREFIX } from './outbox';
+import { Outbox, PUT_ACK_PREFIX, PUT_ATTEMPT_PREFIX } from './outbox';
 import { ProfilePanel } from './panel';
 import { PlayerController } from './player';
 import { ProfileManager } from './profiles';
@@ -75,7 +75,7 @@ function boot(): void {
   function localKey(key: string, scope: string): string {
     return key === KEYS.ACTIVE_PROFILE || key === KEYS.OUTBOX || key === profileIndex
       || key.indexOf(KEYS.MIRROR_PREFIX) === 0 || key.indexOf(KEYS.SNAPSHOT_PREFIX) === 0 || key.indexOf(historyReadyPrefix) === 0
-      || key.indexOf(PUT_ACK_PREFIX) === 0 ? connectionStorageKey(scope, key) : key;
+      || key.indexOf(PUT_ACK_PREFIX) === 0 || key.indexOf(PUT_ATTEMPT_PREFIX) === 0 ? connectionStorageKey(scope, key) : key;
   }
   function scopedStore(scope: () => string): KeyValueStore {
     return {
@@ -175,8 +175,15 @@ function boot(): void {
   const sync = new SyncEngine({
     adapter, profiles, outbox, deletions, store, mirrorFor, getConfig: () => currentCfg, isPlayerOpen,
     canReplay: id => typeof readMap<number>(store, profileIndex)[id] === 'number',
-    canPublish: id => store.get(historyReadyPrefix + id, false),
-    onHistoryLoaded: id => store.set(historyReadyPrefix + id, true),
+    canPublish: id => {
+      const incarnation = readMap<number>(store, profileIndex)[id];
+      return typeof incarnation === 'number' && store.get<unknown>(historyReadyPrefix + id, null) === incarnation;
+    },
+    onHistoryLoaded: id => {
+      const incarnation = readMap<number>(store, profileIndex)[id];
+      if (typeof incarnation === 'number') store.set(historyReadyPrefix + id, incarnation);
+    },
+    revokePublish: id => { store.remove(historyReadyPrefix + id); },
     onProfileCleaned: id => store.remove(historyReadyPrefix + id),
     getSpace: () => space,
     getIncarnation: (scope, id) => readMap<number>(nativeStore, localKey(profileIndex, scope))[id],

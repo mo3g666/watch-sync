@@ -302,6 +302,25 @@ export function isValidRecord(r: unknown): r is RecordData {
   return true;
 }
 
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value !== null && typeof value === 'object') {
+    const source = value as Record<string, unknown>;
+    const result: Record<string, unknown> = {};
+    Object.keys(source).sort().forEach((name) => {
+      if (name === 'updatedAt' || name === 'pending' || name === 'started' || name === 'replacedEpisode') return;
+      result[name] = stableValue(source[name]);
+    });
+    return result;
+  }
+  return value;
+}
+
+/** Compares the record payload without the server timestamp or local flags. */
+export function recordFingerprint(record: unknown): string {
+  try { return JSON.stringify(stableValue(record)); } catch { return ''; }
+}
+
 /** Local mirror flags and arbitrary server/card fields never cross this boundary. */
 export function normalizeCloudRecord(raw: unknown): RecordData | null {
   if (!isValidRecord(raw)) return null;

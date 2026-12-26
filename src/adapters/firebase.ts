@@ -2,7 +2,7 @@ import { LIMITS } from '../config';
 import { httpJson } from '../http';
 import type { HttpRequestOptions } from '../http';
 import { log } from '../log';
-import { normalizeCloudRecord } from '../metadata';
+import { normalizeCloudRecord, recordFingerprint } from '../metadata';
 import type { AdapterConfig, BackendState, Callback, CleanupGate, HistoryMutation, Profile, RecordData, RecordDraft, StorageAdapter } from '../types';
 
 type Nodes<T> = Record<string, T | null>;
@@ -165,25 +165,60 @@ export class FirebaseAdapter implements StorageAdapter {
   putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void {
     const path = ['history', profileId, key];
     const data = { ...record, updatedAt: { '.sv': 'timestamp' } };
-    const put: Callback<void> = checkErr => {
-      if (checkErr) return cb(checkErr);
-      if (guard && !guard.current()) return cb(staleMutation);
+    const accept = (saved: unknown): void => {
+      const parsed = historyRecord(key, saved);
+      if (parsed) return cb(null, parsed);
+      if (guard && !guard.current()) return cb(null);
+      this.request('GET', path, (readErr, raw) => {
+        if (readErr) return cb(readErr);
+        const confirmed = historyRecord(key, raw);
+        if (!confirmed) return cb(invalidResponse);
+        cb(null, confirmed);
+      });
+    };
+    if (!guard) {
       this.request<RecordData | null>('PUT', path, (err, saved) => {
         if (err) return cb(err);
-        if (guard) guard.applied();
-        const parsed = historyRecord(key, saved);
-        if (parsed) return cb(null, parsed);
-        if (guard && !guard.current()) return cb(null);
-        this.request('GET', path, (readErr, data) => {
-          if (readErr) return cb(readErr);
-          const confirmed = historyRecord(key, data);
-          if (!confirmed) return cb(invalidResponse);
-          cb(null, confirmed);
-        });
-      }, '', data, undefined, undefined, !!guard);
-    };
-    if (guard) this.checkProfile(profileId, guard, put);
-    else put(null);
+        accept(saved);
+      }, '', data);
+      return;
+    }
+    if (!guard.current()) return cb(staleMutation);
+    this.checkProfile(profileId, guard, checkErr => {
+      if (checkErr) return cb(checkErr);
+      if (!guard.current()) return cb(staleMutation);
+      let etag: string | null = null;
+      this.request<unknown>('GET', path, (readErr, raw) => {
+        if (readErr) return cb(readErr);
+        const current = raw === null ? null : historyRecord(key, raw);
+        if (raw !== null && !current) return cb(invalidResponse);
+        const tag = raw === null ? null : etag;
+        const version = JSON.stringify([current ? recordFingerprint(current) : null, tag]);
+        const decision = guard.preparePut ? guard.preparePut(version, recordFingerprint(record)) : 'send';
+        if (decision === 'blocked') return cb(staleMutation);
+        if (decision === 'applied' || decision === 'superseded') {
+          if (!current) return cb(staleMutation);
+          if (decision === 'applied') guard.applied();
+          return cb(null, current);
+        }
+        if (!guard.current()) return cb(staleMutation);
+        const headers = tag ? { 'If-Match': tag } : (raw === null ? { 'If-Match': 'null_etag' } : undefined);
+        this.request<unknown>('PUT', path, (err, saved) => {
+          if (err) {
+            if (err.status !== 412) return cb(err);
+            // Another version won the conditional write; return it without overwriting.
+            return this.request<unknown>('GET', path, (freshErr, fresh) => {
+              if (freshErr) return cb(freshErr);
+              const confirmed = fresh === null ? null : historyRecord(key, fresh);
+              if (!confirmed) return cb(staleMutation);
+              cb(null, confirmed);
+            });
+          }
+          guard.applied();
+          accept(saved);
+        }, '', data, headers, undefined, true);
+      }, '', undefined, { 'X-Firebase-ETag': 'true' }, value => { etag = value; });
+    });
   }
 
   deleteRecord(profileId: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void {
@@ -199,7 +234,7 @@ export class FirebaseAdapter implements StorageAdapter {
         if (profileErr) return cb(profileErr);
         if (!guard.current()) return cb(staleMutation);
         if (!current) return cb(null);
-        const decision = guard.prepareDelete!(JSON.stringify(current));
+        const decision = guard.prepareDelete!(JSON.stringify([current, etag]));
         if (decision === 'superseded') return cb(null);
         if (decision !== 'send' || !guard.current()) return cb(staleMutation);
         this.request('DELETE', path, err => cb(err), '', undefined, etag ? { 'If-Match': etag } : undefined, undefined, true);

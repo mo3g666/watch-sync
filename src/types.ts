@@ -91,6 +91,7 @@ export type CleanupGate = (candidate: CleanupCandidate,
 export interface HistoryMutation {
   createdAt: number;
   current: () => boolean;
+  preparePut?: (version: string, content: string) => 'send' | 'applied' | 'superseded' | 'blocked';
   prepareDelete?: (version: string) => 'send' | 'superseded' | 'blocked';
   applied: () => void;
 }
