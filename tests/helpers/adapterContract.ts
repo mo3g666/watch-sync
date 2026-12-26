@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import type { BackendState, Callback, Profile, RecordData, RecordDraft, StorageAdapter } from '../../src/types';
+import { describe, expect, it, vi } from 'vitest';
+import type { BackendState, Callback, FavoriteData, FavoriteDraft, Profile, RecordData, RecordDraft, StorageAdapter } from '../../src/types';
 
 export function call<T>(fn: (cb: Callback<T>) => void): Promise<T> {
   return new Promise((resolve, reject) => fn((err, result) => {
@@ -16,6 +16,48 @@ const draft: RecordDraft = {
 
 export function runAdapterContract(label: string, makeAdapter: () => StorageAdapter): void {
   describe(label + ' adapter contract', () => {
+    it('stores the same favorite id independently by category, limits results and cascades with the profile', async () => {
+      const a = makeAdapter();
+      const id = a.initialProfileId;
+      await call<void>(cb => a.putProfile({ id, name: 'Main', avatar: 'a1', createdAt: 1000 }, cb));
+      const favorite: FavoriteDraft = { key: '42', category: 'book', card: { id: 42, source: 'tmdb', title: 'A' }, device: 'd1' };
+      const first = await call<FavoriteData>(cb => a.putFavorite(id, 'book', '42', favorite, cb));
+      expect(first).toMatchObject(favorite);
+      expect(first.updatedAt).toBeGreaterThan(0);
+      await call<FavoriteData>(cb => a.putFavorite(id, 'like', '42', { ...favorite, category: 'like' }, cb));
+      const modified = await call<FavoriteData>(cb => a.putFavorite(id, 'book', '42', { ...favorite, device: 'd2' }, cb));
+      expect(await call<FavoriteData[]>(cb => a.listFavorites(id, 1, cb))).toEqual([modified]);
+      await call<void>(cb => a.deleteFavorite(id, 'like', '42', cb));
+      await call<void>(cb => a.deleteFavorite(id, 'like', '42', cb));
+      expect(await call<FavoriteData[]>(cb => a.listFavorites(id, 200, cb))).toEqual([modified]);
+      await call<void>(cb => a.deleteProfile(id, cb));
+      expect(await call<FavoriteData[]>(cb => a.listFavorites(id, 200, cb))).toEqual([]);
+    });
+    it('guards favorite mutations against stale versions', async () => {
+      const a = makeAdapter();
+      const id = a.initialProfileId;
+      await call<void>(cb => a.putProfile({ id, name: 'Main', avatar: 'a1', createdAt: 1000 }, cb));
+      const state = await call<BackendState>(cb => a.getState(cb));
+      const createdAt = state.profiles.filter(profile => profile.id === id)[0].createdAt;
+      const favorite: FavoriteDraft = { key: '7', category: 'like', card: { id: 7, source: 'tmdb', title: 'B' }, device: 'd1' };
+      const saved = await call<FavoriteData>(cb => a.putFavorite(id, 'like', '7', favorite, cb));
+      let decision: 'send' | 'applied' | 'superseded' | 'blocked' = 'superseded';
+      const applied = vi.fn();
+      const guard = {
+        createdAt, current: () => true, applied,
+        preparePut: () => decision, prepareDelete: () => decision as 'send' | 'superseded' | 'blocked',
+      };
+      const kept = await call<FavoriteData>(cb => a.putFavorite(id, 'like', '7', { ...favorite, device: 'd2' }, cb, guard));
+      expect(kept).toMatchObject({ device: 'd1', updatedAt: saved.updatedAt });
+      await call<void>(cb => a.deleteFavorite(id, 'like', '7', cb, guard));
+      expect(await call<FavoriteData[]>(cb => a.listFavorites(id, 200, cb))).toEqual([saved]);
+      decision = 'send';
+      const updated = await call<FavoriteData>(cb => a.putFavorite(id, 'like', '7', { ...favorite, device: 'd3' }, cb, guard));
+      expect(updated).toMatchObject({ device: 'd3' });
+      await call<void>(cb => a.deleteFavorite(id, 'like', '7', cb, guard));
+      expect(await call<FavoriteData[]>(cb => a.listFavorites(id, 200, cb))).toEqual([]);
+      await call<void>(cb => a.deleteProfile(id, cb));
+    });
     it('manages profiles and single default', async () => {
       const a = makeAdapter();
       expect(await call<BackendState>(cb => a.getState(cb))).toEqual({ profiles: [], defaultProfileId: null });

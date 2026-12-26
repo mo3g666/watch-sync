@@ -3,7 +3,7 @@ import { createAdapter } from '../src/adapters';
 import { PocketBaseAdapter } from '../src/adapters/pocketbase';
 import { LIMITS } from '../src/config';
 import type { httpJson, HttpRequestOptions } from '../src/http';
-import type { BackendState, Callback, HttpError, Profile, RecordData, RecordDraft } from '../src/types';
+import type { BackendState, Callback, FavoriteData, HttpError, Profile, RecordData, RecordDraft } from '../src/types';
 import { call, runAdapterContract, runAdapterErrorContract } from './helpers/adapterContract';
 
 const config = { url: 'https://pb.test', key: 'sec' };
@@ -90,7 +90,7 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
   key?: string;
   ignoreSort?: boolean;
 } = {}) {
-  const db: Record<string, Tree[]> = { sync_profiles: [], sync_settings: [], sync_history: [] };
+  const db: Record<string, Tree[]> = { sync_profiles: [], sync_settings: [], sync_history: [], sync_favorites: [] };
   const requests: HttpRequestOptions[] = [];
   let tick = serverNow;
   let generated = 0;
@@ -152,10 +152,11 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
             let filtered = rows.slice();
             const filter = url.searchParams.get('filter');
             if (filter !== null) {
-              if (collection !== 'sync_history') throw new Error('Unsupported filter');
-              const parsed = parseHistoryFilter(filter);
+              if (collection !== 'sync_history' && collection !== 'sync_favorites') throw new Error('Unsupported filter');
+              const category = collection === 'sync_favorites' ? / && category='(book|like|wath)'/.exec(filter) : null;
+              const parsed = parseHistoryFilter(category ? filter.replace(category[0], '') : filter);
               if (!parsed) throw new Error('Bad filter');
-              filtered = filtered.filter(row => row.profile === parsed.profile && (parsed.key === null || row.content_key === parsed.key));
+              filtered = filtered.filter(row => row.profile === parsed.profile && (parsed.key === null || row.content_key === parsed.key) && (!category || row.category === category[1]));
             }
             const sort = url.searchParams.get('sort');
             if (sort !== null) {
@@ -240,6 +241,7 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
           rows.splice(index, 1);
           if (collection === 'sync_profiles') {
             db.sync_history = db.sync_history.filter(row => row.profile !== recordId);
+            db.sync_favorites = db.sync_favorites.filter(row => row.profile !== recordId);
           }
           result = null;
           break;
@@ -266,6 +268,19 @@ function makeFake({ serverNow = 10000, key = config.key, ignoreSort = false }: {
 runAdapterContract('pocketbase', () => makeFake().adapter);
 
 describe('PocketBase REST adapter', () => {
+  it('rejects a malformed favorite row and keeps guarded favorites intact', async () => {
+    const fake = makeFake();
+    const profile = 'lwsdefault00001';
+    fake.seed('sync_favorites', { profile, category: 'book', content_key: '42', card: { id: '42', source: 'tmdb', title: 'A' }, device: 'd1' });
+    expect(await call<FavoriteData[]>(cb => fake.adapter.listFavorites(profile, 200, cb))).toHaveLength(1);
+    const broken = makeFake();
+    broken.seed('sync_favorites', { profile, category: 'book', content_key: '42', card: { id: '42', title: 'A' }, device: 'd1' });
+    await expect(call<FavoriteData[]>(cb => broken.adapter.listFavorites(profile, 200, cb))).rejects.toMatchObject({ status: 0 });
+    const badCategory = makeFake();
+    badCategory.seed('sync_favorites', { profile, category: 'history', content_key: '42', card: { id: '42', source: 'tmdb', title: 'A' }, device: 'd1' });
+    await expect(call<FavoriteData[]>(cb => badCategory.adapter.listFavorites(profile, 200, cb))).rejects.toMatchObject({ status: 0 });
+  });
+
   it('rejects a truncated profile page even when every returned row is valid', async () => {
     const fake = makeFake();
     fake.seed('sync_profiles', { name: 'Main', avatar: 'a1' });
@@ -681,6 +696,7 @@ describe('PocketBase REST adapter', () => {
       expectReq('DELETE', '/api/collections/sync_history/records/' + orphanStray.id),
       expectReq('GET', '/api/collections/sync_history/records/' + lateExpired.id),
       expectReq('DELETE', '/api/collections/sync_history/records/' + lateExpired.id),
+      expectReq('GET', '/api/collections/sync_favorites/records?perPage=500&page=1'),
     ]);
     const remaining = db.sync_history.map(row => row.id);
     expect(remaining).toHaveLength(499);
@@ -695,6 +711,7 @@ describe('PocketBase REST adapter', () => {
     await expect(call<void>(cb => adapter.cleanup(['main'], cb))).resolves.toBeUndefined();
     expect(requests).toEqual([
       expectReq('GET', '/api/collections/sync_history/records?perPage=500&page=1'),
+      expectReq('GET', '/api/collections/sync_favorites/records?perPage=500&page=1'),
     ]);
   });
 
@@ -824,7 +841,7 @@ describe('PocketBase REST adapter', () => {
     const seeded = fake.seed('sync_history', historyRow(profile, draft.key, { completed: true, updated: new Date(99).toISOString() }));
     let finish!: () => void;
     const adapter = new PocketBaseAdapter(config, (opts, cb) => fake.http(opts, (err, data) => {
-      if (opts.url.endsWith('perPage=500&page=1')) finish = () => cb(err, data as any);
+      if (opts.url.endsWith('/sync_history/records?perPage=500&page=1')) finish = () => cb(err, data as any);
       else cb(err, data as any);
     }), () => now);
     const cleaning = call<void>(cb => adapter.cleanup([profile], cb));

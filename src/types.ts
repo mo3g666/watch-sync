@@ -112,6 +112,7 @@ export interface HistoryMutation {
 export interface StorageAdapter {
   readonly initialProfileId: string;
   readonly guardedHistory?: boolean;
+  readonly guardedFavorites?: boolean;
   readonly emptyHistoryAuthoritative?: boolean;
   getState(cb: Callback<BackendState>): void;
   createInitialProfile?(profile: Profile, cb: Callback<void>): void;
@@ -122,6 +123,9 @@ export interface StorageAdapter {
   listHistory(profileId: string, limit: number, cb: Callback<RecordData[]>): void;
   putRecord(profileId: string, key: string, record: RecordDraft, cb: Callback<RecordData>, guard?: HistoryMutation): void;
   deleteRecord(profileId: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void;
+  listFavorites(profileId: string, limit: number, cb: Callback<FavoriteData[]>): void;
+  putFavorite(profileId: string, category: string, key: string, draft: FavoriteDraft, cb: Callback<FavoriteData>, guard?: HistoryMutation): void;
+  deleteFavorite(profileId: string, category: string, key: string, cb: Callback<void>, guard?: HistoryMutation): void;
   cleanup(validProfileIds: string[], cb: Callback<void>, gate?: CleanupGate): void;
   ping(cb: Callback<void>): void;
 }
