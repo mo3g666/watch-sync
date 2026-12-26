@@ -277,6 +277,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   const activityListener = listener();
   const playerListener = listener();
   const timelineListener = listener();
+  const favoriteListener = listener();
   // Lampa 4.56 (lampa.mx/app.min.js), filename$1(): 'file_view', with '_' + profile.id only when CUB sync is enabled.
   const filename = 'file_view';
   const components: Record<string, unknown> = {};
@@ -357,6 +358,7 @@ export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
     Listener: appListener,
     Timeline: timeline,
     Favorite: {
+      listener: favoriteListener,
       read: (...args: unknown[]): void => {
         favoriteReads.push(1);
         favoriteReadCalls.push(args);
