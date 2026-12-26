@@ -190,6 +190,17 @@ describe('capture', () => {
     expect(mirror.get('tmdb_123')).toMatchObject({ started: true, episode: 6 });
   });
 
+  it('keeps a pending deletion when the player is opened without new progress', () => {
+    capture.start();
+    deletions.add('p1', 'tmdb_123');
+
+    host.emitPlayer('start', firstPlay);
+    expect(deletions.has('p1', 'tmdb_123')).toBe(true);
+
+    host.emitTimelineUpdate('h1', { time: 100, duration: 1000, updated: 1 });
+    expect(deletions.has('p1', 'tmdb_123')).toBe(false);
+  });
+
   it('skips updates below the minimum watch time', () => {
     capture.start();
     host.emitPlayer('start', firstPlay);

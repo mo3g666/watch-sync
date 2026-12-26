@@ -92,6 +92,20 @@ describe('Deletions', () => {
     expect(deletions.has('', 'k')).toBe(false);
   });
 
+  it('filters corrupted entries with invalid profile ids or keys', () => {
+    const host = createHost();
+    host.storage.set('lws_deletes', {
+      p: { '': 1, valid: 5, badtime: 'x' },
+      '': { k: 2 },
+    });
+
+    const deletions = new Deletions(lampaStore());
+
+    expect(deletions.entries()).toEqual([{ profileId: 'p', key: 'valid' }]);
+    expect(deletions.has('p', 'valid')).toBe(true);
+    expect(deletions.has('p', '')).toBe(false);
+  });
+
   it('does not mutate storage when removing a missing profile or key', () => {
     createHost();
     const store = lampaStore();

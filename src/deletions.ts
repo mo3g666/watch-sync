@@ -43,10 +43,12 @@ export class Deletions {
     const raw = readMap<unknown>(this.store, KEYS.DELETES);
     const tree: DeletionTree = {};
     Object.keys(raw).forEach((profileId) => {
+      if (!isValidText(profileId)) return;
       const branch = raw[profileId];
       if (!isPlainObject(branch)) return;
       const keys: Record<string, number> = {};
       Object.keys(branch).forEach((key) => {
+        if (!isValidText(key)) return;
         const value = branch[key];
         if (typeof value === 'number' && isFinite(value)) {
           setOwn(keys, key, value);

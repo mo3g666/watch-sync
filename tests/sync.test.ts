@@ -890,4 +890,78 @@ describe('SyncEngine', () => {
     expect(deleteSpy).toHaveBeenCalledWith('main', 'film', expect.any(Function));
     expect(deletions.has('main', 'film')).toBe(false);
   });
+
+  it('waits for an in-flight upload before deleting and does not resurrect the mirror', () => {
+    const { engine, adapter, profiles, mirrorFor, deletions, outbox, enqueue } = setup();
+    profiles.load(() => {});
+    enqueue('main', 'film');
+    let finishPut!: () => void;
+    const realPut = adapter.putRecord.bind(adapter);
+    vi.spyOn(adapter, 'putRecord').mockImplementationOnce((profileId, key, draft, cb) => {
+      finishPut = () => realPut(profileId, key, draft, cb);
+    });
+    const realDelete = adapter.deleteRecord.bind(adapter);
+    const deleteSpy = vi.spyOn(adapter, 'deleteRecord').mockImplementation(realDelete);
+
+    engine.flushOutbox();
+    expect(typeof finishPut).toBe('function');
+    engine.removeActiveRecord('film');
+
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(deletions.has('main', 'film')).toBe(true);
+
+    finishPut();
+
+    expect(deleteSpy).toHaveBeenCalledWith('main', 'film', expect.any(Function));
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(deletions.has('main', 'film')).toBe(false);
+    expect(outbox.get('main', 'film')).toBeNull();
+    expect(adapter.history.main.film).toBeUndefined();
+  });
+
+  it('ignores a stale cloud response when the record is deleted during the pull', () => {
+    const { engine, adapter, profiles, mirrorFor, deletions, host } = setup();
+    profiles.load(() => {});
+    adapter.seedRecord('main', record('film'));
+    mirrorFor('main').put({ ...record('film'), pending: false });
+    let finishList!: Callback<RecordData[]>;
+    vi.spyOn(adapter, 'listHistory').mockImplementationOnce((_id, _limit, cb) => { finishList = cb; });
+
+    engine.refresh(true);
+    engine.removeActiveRecord('film');
+    expect(deletions.has('main', 'film')).toBe(false);
+    expect(mirrorFor('main').get('film')).toBeNull();
+
+    finishList(null, [record('film')]);
+
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(host.Lampa.Timeline.views['hash-film']).toBeUndefined();
+  });
+
+  it('ignores a cloud response that started while the deletion was still in flight', () => {
+    const { engine, adapter, profiles, mirrorFor, deletions, host } = setup();
+    profiles.load(() => {});
+    adapter.seedRecord('main', record('film'));
+    mirrorFor('main').put({ ...record('film'), pending: false });
+    let finishDelete!: () => void;
+    const realDelete = adapter.deleteRecord.bind(adapter);
+    vi.spyOn(adapter, 'deleteRecord').mockImplementationOnce((profileId, key, cb) => {
+      finishDelete = () => realDelete(profileId, key, cb);
+    });
+
+    engine.removeActiveRecord('film');
+    expect(deletions.has('main', 'film')).toBe(true);
+    let finishList!: Callback<RecordData[]>;
+    vi.spyOn(adapter, 'listHistory').mockImplementationOnce((_id, _limit, cb) => { finishList = cb; });
+    engine.refresh(true);
+    expect(typeof finishList).toBe('function');
+
+    finishDelete();
+    expect(deletions.has('main', 'film')).toBe(false);
+    finishList(null, [record('film')]);
+
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(host.Lampa.Timeline.views['hash-film']).toBeUndefined();
+  });
 });

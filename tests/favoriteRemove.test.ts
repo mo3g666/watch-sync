@@ -47,7 +47,7 @@ describe('hookFavoriteRemove', () => {
     hookFavoriteRemove(record => removed.push(record));
 
     host.Lampa.Listener.send('state:changed', {
-      target: 'favorite', reason: 'update', method: 'remove', type: 'history',
+      target: 'favorite', method: 'remove', type: 'history',
       card: { lwsync: rec('tmdb_2') },
     });
     expect(removed.map(record => record.key)).toEqual(['tmdb_2']);

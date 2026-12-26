@@ -29,7 +29,7 @@ export function hookFavoriteRemove(onRemove: RemoveHandler): void {
   if (!appListener || typeof appListener.follow !== 'function') return;
   appListener.follow('state:changed', (event: any) => {
     if (!event || typeof event !== 'object') return;
-    if (event.target !== 'favorite' || event.reason !== 'update') return;
+    if (event.target !== 'favorite') return;
     if (event.method !== 'remove' || event.type !== 'history') return;
     const record = recordFromCard(event.card);
     if (record) onRemove(record);

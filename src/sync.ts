@@ -66,6 +66,8 @@ export class SyncEngine {
   private readonly inFlight: Record<string, boolean | undefined> = {};
   private inFlightDeletes: Record<string, boolean> = {};
   private deleteErrorNotified = false;
+  private tombstoneSeq = 0;
+  private tombstones: Record<string, number> = {};
   private lastPullAt: number | null = null;
   private pulling = false;
   private readonly pendingRemovals: string[] = [];
@@ -91,6 +93,8 @@ export class SyncEngine {
     this.pendingTimelineLoad = null;
     this.inFlightDeletes = {};
     this.deleteErrorNotified = false;
+    this.tombstoneSeq = 0;
+    this.tombstones = {};
     this.stopTimer();
     if (this.retryTimerId !== null) {
       this.clearTimer(this.retryTimerId);
@@ -184,6 +188,7 @@ export class SyncEngine {
         if (!hasProfile(entry.profileId)) continue;
         const token = entryKey(entry.profileId, entry.key);
         if (this.inFlightDeletes[token]) continue;
+        if (this.inFlight[token]) continue;
         if (!deps.deletions.has(entry.profileId, entry.key)) continue;
         this.inFlightDeletes[token] = true;
         deps.adapter.deleteRecord(entry.profileId, entry.key, err => {
@@ -225,6 +230,8 @@ export class SyncEngine {
     if (typeof profileId !== 'string' || profileId.length === 0) return;
     deps.outbox.remove(profileId, key);
     deps.deletions.add(profileId, key);
+    this.tombstoneSeq += 1;
+    this.tombstones[entryKey(profileId, key)] = this.tombstoneSeq;
     deps.mirrorFor(profileId).remove(key);
     this.applyActiveProfileState(profileId);
     deps.onChange();
@@ -277,7 +284,8 @@ export class SyncEngine {
           } else {
             this.saveErrorNotified = false;
             const current = deps.outbox.get(entry.profileId, entry.key);
-            if (!current || JSON.stringify(sent) === JSON.stringify(current)) {
+            const deleting = deps.deletions.has(entry.profileId, entry.key);
+            if (!deleting && (!current || JSON.stringify(sent) === JSON.stringify(current))) {
               deps.outbox.remove(entry.profileId, entry.key);
               try {
                 const mirror = deps.mirrorFor(entry.profileId);
@@ -288,13 +296,16 @@ export class SyncEngine {
               } catch {
                 log('Warning: mirror write failed after saving progress');
               }
-            } else {
+            } else if (!deleting) {
               needsFollowUp = true;
             }
             deps.onChange();
           }
           delete this.inFlight[token];
           if (needsFollowUp && version === this.stopVersion) this.queueFlush(entry.profileId, entry.key);
+          if (version === this.stopVersion && deps.deletions.has(entry.profileId, entry.key)) {
+            this.flushDeletions();
+          }
           next();
         });
         return;
@@ -351,16 +362,28 @@ export class SyncEngine {
   private pullHistory(version: number): void {
     const deps = this.deps;
     const activeId = deps.profiles.getActiveId();
+    const deletingAtStart: Record<string, boolean> = {};
+    deps.deletions.entries().forEach(entry => {
+      if (entry.profileId === activeId) deletingAtStart[entryKey(entry.profileId, entry.key)] = true;
+    });
+    const pullSeq = this.tombstoneSeq;
     deps.adapter.listHistory(activeId, LIMITS.HISTORY_LIMIT, (err, records) => this.runPullStep(version, () => {
       try {
         if (err) deps.notify(t('sync.historyReadError'));
         else if (deps.profiles.getProfiles().some(profile => profile.id === activeId)) {
           const mirror = deps.mirrorFor(activeId);
+          const isDeleting = (profileId: string, key: string): boolean => {
+            const token = entryKey(profileId, key);
+            if (deletingAtStart[token]) return true;
+            if (deps.deletions.has(profileId, key)) return true;
+            const seq = this.tombstones[token];
+            return typeof seq === 'number' && seq > pullSeq;
+          };
           mergeCloudRecords(records || [], {
             profileId: activeId,
             mirror,
             outbox: deps.outbox,
-            isDeleting: (profileId: string, key: string) => deps.deletions.has(profileId, key),
+            isDeleting,
             timeline: {
               update(params: TimelineUpdateParams): void {
                 // A response for the old profile must not update the new live Timeline.
@@ -372,6 +395,7 @@ export class SyncEngine {
           });
           reconcileCloudRecords(records || [], { profileId: activeId, mirror, outbox: deps.outbox });
           mirror.prune(LIMITS.MIRROR_LIMIT);
+          this.clearTombstones(pullSeq);
         }
       } finally {
         if (version === this.stopVersion) {
@@ -388,6 +412,13 @@ export class SyncEngine {
         }
       }
     }));
+  }
+
+  private clearTombstones(upTo: number): void {
+    const tokens = Object.keys(this.tombstones);
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (this.tombstones[tokens[i]] <= upTo) delete this.tombstones[tokens[i]];
+    }
   }
 
   private stopTimer(): void {

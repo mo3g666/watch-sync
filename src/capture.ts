@@ -81,9 +81,9 @@ export class Capture {
     if (!key) return;
     try {
       const mirror = this.deps.mirrorFor(profileId);
-      this.deps.deletions.remove(profileId, key);
       const existing = mirror.get(key);
       if (!existing || !existing.completed) return;
+      this.deps.deletions.remove(profileId, key);
       const season = meta.season > 0 ? meta.season : existing.season;
       const episode = meta.episode > 0 ? meta.episode : existing.episode;
       if (!(season > 0 || episode > 0)) return;
