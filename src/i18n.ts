@@ -8,6 +8,7 @@ interface Message {
 const MESSAGES: Record<string, Message> = {
   'common.error': { ru: 'Ошибка', en: 'Error' },
   'row.title': { ru: '🍿 ПРОДОЛЖИТЬ ПРОСМОТР', en: '🍿 CONTINUE WATCHING' },
+  'row.removed': { ru: 'Удалено из продолжения просмотра', en: 'Removed from continue watching' },
   'row.damaged': { ru: 'запись повреждена', en: 'record is damaged' },
   'profiles.defaultName': { ru: 'Основной', en: 'Main' },
   'profiles.activeSaveError': { ru: 'Ошибка сохранения активного профиля', en: 'Failed to save active profile' },
@@ -37,6 +38,7 @@ const MESSAGES: Record<string, Message> = {
   'sync.historyReadError': { ru: 'Ошибка чтения истории', en: 'Failed to read history' },
   'sync.readErrorPrefix': { ru: 'Ошибка чтения', en: 'Failed to read' },
   'sync.saveError': { ru: 'Ошибка сохранения', en: 'Save error' },
+  'sync.deleteError': { ru: 'Ошибка удаления', en: 'Delete error' },
   'sync.profileDeleted': { ru: 'Профиль удалён — переключено на «{name}»', en: 'Profile deleted — switched to “{name}”' },
   'sync.playerOpen': { ru: 'Сначала закройте плеер', en: 'Close the player first' },
   'sync.unavailable': { ru: 'Синхронизация недоступна: проверьте настройки Watch Sync', en: 'Sync unavailable: check Watch Sync settings' },

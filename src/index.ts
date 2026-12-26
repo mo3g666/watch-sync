@@ -1,6 +1,7 @@
 import { createAdapter } from './adapters';
 import { Capture } from './capture';
 import { getConfig, isEnabled, KEYS } from './config';
+import { Deletions } from './deletions';
 import { applyHeadUi } from './headUi';
 import { httpJson } from './http';
 import { t } from './i18n';
@@ -104,6 +105,7 @@ function boot(): void {
   };
 
   const outbox = new Outbox(store);
+  const deletions = new Deletions(store);
   const profiles = new ProfileManager(adapter, store);
   const mirrorFor = (id: string): MirrorStore => new MirrorStore(store, id);
   const isPlayerOpen = (): boolean => !!(Lampa.Player && typeof Lampa.Player.opened === 'function' && Lampa.Player.opened());
@@ -117,7 +119,7 @@ function boot(): void {
   }
 
   const sync = new SyncEngine({
-    adapter, profiles, outbox, store, mirrorFor, getConfig, isPlayerOpen,
+    adapter, profiles, outbox, deletions, store, mirrorFor, getConfig, isPlayerOpen,
     notify: syncNotify,
     onProfileFallback: (deletedId, activeId) => {
       if (getConfig().debug) log(t('log.profileFallback'), deletedId, activeId);

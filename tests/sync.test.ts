@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { getConfig, KEYS, LIMITS } from '../src/config';
+import { Deletions } from '../src/deletions';
 import { MirrorStore } from '../src/mirror';
 import { Outbox } from '../src/outbox';
 import { ProfileManager } from '../src/profiles';
@@ -36,6 +37,7 @@ function setup(activeId = 'main') {
   adapter.setDefaultRaw('main');
   const profiles = new ProfileManager(adapter, store);
   const outbox = new Outbox(store);
+  const deletions = new Deletions(store);
   const mirrorFor = (id: string) => new MirrorStore(store, id);
   const onChange = vi.fn();
   const onProfileFallback = vi.fn();
@@ -49,7 +51,7 @@ function setup(activeId = 'main') {
   });
   const clearTimer = vi.fn((id: number) => { timers.delete(id); });
   const engine = new SyncEngine({
-    adapter, profiles, outbox, store, mirrorFor, getConfig,
+    adapter, profiles, outbox, deletions, store, mirrorFor, getConfig,
     isPlayerOpen: host.Lampa.Player.opened, notify: host.Lampa.Noty.show, onChange, onProfileFallback,
     now: () => now, setTimer, clearTimer,
   });
@@ -69,7 +71,7 @@ function setup(activeId = 'main') {
   }
 
   return {
-    engine, adapter, profiles, host, store, outbox, mirrorFor, onChange, onProfileFallback,
+    engine, adapter, profiles, host, store, outbox, deletions, mirrorFor, onChange, onProfileFallback,
     timers, setTimer, clearTimer, fire, enqueue, advance: (ms: number) => { now += ms; },
   };
 }
@@ -94,7 +96,7 @@ describe('SyncEngine', () => {
     host.storageSet('file_view', secondViews);
     if (outcome === 'error') finish(offline);
     else finish(null, [record('B')]);
-    const expected = outcome === 'error' ? ['hash-A', 'hash-pending'] : ['hash-A', 'hash-pending', 'hash-B'];
+    const expected = outcome === 'error' ? ['hash-A', 'hash-pending'] : ['hash-pending', 'hash-B'];
     expect(Object.keys(host.Lampa.Timeline.views)).toEqual(expected);
     expect(host.storageGet('file_view')).toEqual(host.Lampa.Timeline.views);
     expect(host.storageGet('lws_snap_file_view_main')).toEqual(host.Lampa.Timeline.views);
@@ -117,7 +119,7 @@ describe('SyncEngine', () => {
 
     finish(null, [record('late-main')]);
     expect(list.mock.calls.map(([id]) => id)).toEqual(['main', 'p2']);
-    expect(Object.keys(host.Lampa.Timeline.views)).toEqual(['hash-second', 'hash-second-cloud']);
+    expect(Object.keys(host.Lampa.Timeline.views)).toEqual(['hash-second-cloud']);
   });
 
   it('pulls at most 50 records for the active profile and merges them into Timeline and mirror', () => {
@@ -205,6 +207,7 @@ describe('SyncEngine', () => {
       outbox.put('main', draft.key, draft);
       engine.flushOutbox();
     } else {
+      for (let i = 0; i < LIMITS.MIRROR_LIMIT; i += 1) adapter.seedRecord('main', record('old-' + i, i));
       adapter.seedRecord('main', { ...draft, updatedAt });
       engine.refresh();
     }
@@ -531,6 +534,7 @@ describe('SyncEngine', () => {
     const { engine, adapter, profiles, host, store, enqueue, outbox, mirrorFor } = setup('p2');
     adapter.seedProfile({ id: 'p3', name: 'Third', avatar: 'a3', createdAt: 3 });
     mirrorFor('p2').put({ ...record('second'), ...secondViews['hash-second'] });
+    adapter.seedRecord('p2', { ...record('second'), ...secondViews['hash-second'] });
     engine.refresh();
     store.set('file_view', secondViews);
     store.set(snapshotKey('file_view', 'p3'), mainViews);
@@ -603,6 +607,7 @@ describe('SyncEngine', () => {
     const { engine, adapter, profiles, host, store, onChange, mirrorFor } = setup();
     const listHistory = vi.spyOn(adapter, 'listHistory');
     mirrorFor('p2').put({ ...record('second'), ...secondViews['hash-second'] });
+    adapter.seedRecord('p2', { ...record('second'), ...secondViews['hash-second'] });
     engine.refresh();
     store.set('file_view', mainViews);
     store.set(snapshotKey('file_view', 'p2'), secondViews);
@@ -628,7 +633,7 @@ describe('SyncEngine', () => {
   });
 
   it('reflects the active profile mirror in Lampa favorite history on refresh', () => {
-    const { engine, host, mirrorFor } = setup();
+    const { engine, adapter, host, mirrorFor } = setup();
     host.storageSet('favorite', {
       card: [{ id: 'like-1', title: 'Liked' }],
       history: ['stale'],
@@ -636,6 +641,8 @@ describe('SyncEngine', () => {
     });
     mirrorFor('main').put({ ...record('older', 100), title: 'Older' });
     mirrorFor('main').put({ ...record('newer', 300), title: 'Newer' });
+    adapter.seedRecord('main', { ...record('older', 100), title: 'Older' });
+    adapter.seedRecord('main', { ...record('newer', 300), title: 'Newer' });
 
     engine.refresh(true);
 
@@ -674,7 +681,7 @@ describe('SyncEngine', () => {
 
   it('adds a cloud-merged record to Lampa favorite history after a pull', () => {
     const { engine, adapter, host, mirrorFor } = setup();
-    mirrorFor('main').put({ ...record('local', 100), title: 'Local' });
+    mirrorFor('main').put({ ...record('local', 100), title: 'Local', pending: true });
     adapter.seedRecord('main', { ...record('cloud', 500), title: 'Cloud' });
 
     engine.refresh(true);
@@ -686,7 +693,7 @@ describe('SyncEngine', () => {
   });
 
   it('replaces Lampa favorite history on profile switch and preserves like and book cards', () => {
-    const { engine, host, mirrorFor } = setup('main');
+    const { engine, adapter, host, mirrorFor } = setup('main');
     host.storageSet('favorite', {
       card: [
         { id: 'like-1', title: 'Liked', poster_path: '/like.jpg' },
@@ -698,6 +705,8 @@ describe('SyncEngine', () => {
     });
     mirrorFor('main').put({ ...record('main-film', 200), title: 'Main film' });
     mirrorFor('p2').put({ ...record('second-film', 400), title: 'Second film' });
+    adapter.seedRecord('main', { ...record('main-film', 200), title: 'Main film' });
+    adapter.seedRecord('p2', { ...record('second-film', 400), title: 'Second film' });
     engine.refresh(true);
     expect(host.storageGet<any>('favorite').history).toEqual(['main-film']);
 
@@ -739,5 +748,146 @@ describe('SyncEngine', () => {
     expect(store.get(snapshotKey('file_view', 'p2'), null)).toBeNull();
     expect(mirrorFor('main').get('film')).toMatchObject({ pending: true });
     expect(store.get(snapshotKey('file_view', 'main'), {})).toEqual(mainViews);
+  });
+
+  it('removes a record locally, rebuilds history, queues and sends the deletion', () => {
+    const { engine, adapter, profiles, host, mirrorFor, outbox, deletions, onChange, enqueue } = setup();
+    profiles.load(() => {});
+    const cloud = record('film', 300);
+    adapter.seedRecord('main', cloud);
+    enqueue('main', 'film');
+    host.noty.length = 0;
+    onChange.mockClear();
+
+    engine.removeActiveRecord('film');
+
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(outbox.get('main', 'film')).toBeNull();
+    expect(deletions.has('main', 'film')).toBe(false);
+    expect(adapter.history.main.film).toBeUndefined();
+    expect(host.Lampa.Timeline.views).toEqual({});
+    expect(host.storageGet<any>('favorite').history || []).toEqual([]);
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(host.noty).toEqual(['Удалено из продолжения просмотра']);
+  });
+
+  it('retries a failed deletion automatically after 5 seconds and clears the queue', () => {
+    const { engine, adapter, profiles, host, mirrorFor, deletions, fire } = setup();
+    profiles.load(() => {});
+    adapter.seedRecord('main', record('film'));
+    mirrorFor('main').put({ ...record('film'), pending: false });
+    adapter.injectError('deleteRecord', offline);
+    host.noty.length = 0;
+
+    engine.removeActiveRecord('film');
+    expect(deletions.has('main', 'film')).toBe(true);
+    expect(host.noty).toEqual(['Удалено из продолжения просмотра', 'Ошибка удаления']);
+
+    fire(LIMITS.RETRY_DELAY_MS);
+    expect(deletions.has('main', 'film')).toBe(false);
+    expect(adapter.history.main.film).toBeUndefined();
+    expect(host.noty).toEqual(['Удалено из продолжения просмотра', 'Ошибка удаления']);
+  });
+
+  it('does not re-merge a cloud record while its deletion is pending', () => {
+    const { engine, adapter, profiles, mirrorFor, deletions, host } = setup();
+    profiles.load(() => {});
+    const cloud = record('film');
+    adapter.seedRecord('main', cloud);
+    mirrorFor('main').put({ ...cloud, pending: false });
+    const realDelete = adapter.deleteRecord.bind(adapter);
+    const deleteSpy = vi.spyOn(adapter, 'deleteRecord').mockImplementation((_p, _k, cb) => cb(offline));
+    host.noty.length = 0;
+
+    engine.removeActiveRecord('film');
+    expect(deletions.has('main', 'film')).toBe(true);
+    expect(mirrorFor('main').get('film')).toBeNull();
+
+    engine.refresh(true);
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(deletions.has('main', 'film')).toBe(true);
+    expect(host.noty).toEqual(['Удалено из продолжения просмотра', 'Ошибка удаления']);
+
+    deleteSpy.mockImplementation(realDelete);
+    engine.refresh(true);
+    expect(deletions.has('main', 'film')).toBe(false);
+    expect(mirrorFor('main').get('film')).toBeNull();
+    expect(adapter.history.main.film).toBeUndefined();
+  });
+
+  it('flushes pending deletions before queued progress writes on refresh', () => {
+    const { engine, adapter, enqueue, deletions } = setup();
+    enqueue('main', 'draft');
+    deletions.add('main', 'gone');
+    const calls: string[] = [];
+    const realDelete = adapter.deleteRecord.bind(adapter);
+    const realPut = adapter.putRecord.bind(adapter);
+    vi.spyOn(adapter, 'deleteRecord').mockImplementation((profileId, key, cb) => {
+      calls.push('delete:' + key);
+      realDelete(profileId, key, cb);
+    });
+    vi.spyOn(adapter, 'putRecord').mockImplementation((profileId, key, draft, cb) => {
+      calls.push('put:' + key);
+      realPut(profileId, key, draft, cb);
+    });
+
+    engine.refresh(true);
+
+    expect(calls).toEqual(['delete:gone', 'put:draft']);
+  });
+
+  it('reconciles the mirror with a successful cloud pull while protecting local work', () => {
+    const { engine, adapter, profiles, mirrorFor, enqueue, host } = setup();
+    profiles.load(() => {});
+    adapter.seedRecord('main', record('fresh', 500));
+    mirrorFor('main').put({ ...record('stale', 100), pending: false });
+    mirrorFor('main').put({ ...record('pendingLocal', 100), pending: true });
+    enqueue('main', 'queued');
+    adapter.injectError('putRecord', offline);
+
+    engine.refresh(true);
+
+    expect(Object.keys(mirrorFor('main').all()).sort()).toEqual(['fresh', 'pendingLocal', 'queued']);
+    expect(mirrorFor('main').get('stale')).toBeNull();
+    expect(host.storageGet<any>('favorite').history).toEqual(['fresh', 'queued', 'pendingLocal']);
+  });
+
+  it('keeps mirror records when the cloud history read fails', () => {
+    const { engine, adapter, mirrorFor } = setup();
+    mirrorFor('main').put({ ...record('stale', 100), pending: false });
+    adapter.injectError('listHistory', offline);
+
+    engine.refresh(true);
+
+    expect(mirrorFor('main').get('stale')).not.toBeNull();
+  });
+
+  it('clears pending deletions for a cleaned profile only', () => {
+    const { engine, deletions } = setup();
+    deletions.add('p2', 'film');
+    deletions.add('main', 'film');
+
+    engine.cleanupLocalProfile('p2');
+
+    expect(deletions.has('p2', 'film')).toBe(false);
+    expect(deletions.has('main', 'film')).toBe(true);
+  });
+
+  it('queues deletion locally while sync is disabled and sends it once re-enabled', () => {
+    const { engine, adapter, profiles, store, mirrorFor, deletions } = setup();
+    profiles.load(() => {});
+    mirrorFor('main').put({ ...record('film'), pending: false });
+    store.set(KEYS.ENABLED, false);
+    const deleteSpy = vi.spyOn(adapter, 'deleteRecord');
+
+    engine.removeActiveRecord('film');
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(deletions.has('main', 'film')).toBe(true);
+    expect(mirrorFor('main').get('film')).toBeNull();
+
+    store.set(KEYS.ENABLED, 'true');
+    engine.refresh(true);
+    expect(deleteSpy).toHaveBeenCalledWith('main', 'film', expect.any(Function));
+    expect(deletions.has('main', 'film')).toBe(false);
   });
 });

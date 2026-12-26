@@ -2,8 +2,9 @@ import { isEnabled, KEYS, LIMITS } from './config';
 import { t } from './i18n';
 import { applyProfileHistory } from './lampaHistory';
 import { log } from './log';
-import { mergeCloudRecords } from './merge';
+import { mergeCloudRecords, reconcileCloudRecords } from './merge';
 import type { TimelineUpdateParams } from './merge';
+import type { Deletions } from './deletions';
 import type { MirrorStore } from './mirror';
 import type { Outbox } from './outbox';
 import type { ProfileManager } from './profiles';
@@ -14,6 +15,7 @@ export interface SyncDeps {
   adapter: StorageAdapter;
   profiles: ProfileManager;
   outbox: Outbox;
+  deletions: Deletions;
   store: KeyValueStore;
   mirrorFor: (profileId: string) => MirrorStore;
   getConfig: () => PluginConfig;
@@ -62,6 +64,8 @@ export class SyncEngine {
   private queued: Record<string, number | undefined> = {};
   private readonly lastFlushAt: Record<string, number | undefined> = {};
   private readonly inFlight: Record<string, boolean | undefined> = {};
+  private inFlightDeletes: Record<string, boolean> = {};
+  private deleteErrorNotified = false;
   private lastPullAt: number | null = null;
   private pulling = false;
   private readonly pendingRemovals: string[] = [];
@@ -85,6 +89,8 @@ export class SyncEngine {
     this.pulling = false;
     this.pendingRemovals.length = 0;
     this.pendingTimelineLoad = null;
+    this.inFlightDeletes = {};
+    this.deleteErrorNotified = false;
     this.stopTimer();
     if (this.retryTimerId !== null) {
       this.clearTimer(this.retryTimerId);
@@ -157,12 +163,73 @@ export class SyncEngine {
         if (deps.onProfileSwitched) deps.onProfileSwitched();
       }
       deps.adapter.cleanup(profileIds, () => {});
-      this.flushOutbox(() => this.runPullStep(version, () => this.pullHistory(version)), force);
+      this.flushDeletions(() => this.flushOutbox(() => this.runPullStep(version, () => this.pullHistory(version)), force));
     })));
   }
 
   queueFlush(profileId: string, key: string): void {
     this.scheduleQueuedFlush(entryKey(profileId, key), LIMITS.SAVE_DEBOUNCE_MS);
+  }
+
+  flushDeletions(cb?: () => void): void {
+    const deps = this.deps;
+    const hasProfile = (id: string): boolean => deps.profiles.getProfiles().some(profile => profile.id === id);
+    const entries = deps.deletions.entries()
+      .filter(entry => !this.inFlightDeletes[entryKey(entry.profileId, entry.key)]);
+    const version = this.stopVersion;
+    let index = 0;
+    const next = (): void => {
+      while (index < entries.length) {
+        const entry = entries[index++];
+        if (!hasProfile(entry.profileId)) continue;
+        const token = entryKey(entry.profileId, entry.key);
+        if (this.inFlightDeletes[token]) continue;
+        if (!deps.deletions.has(entry.profileId, entry.key)) continue;
+        this.inFlightDeletes[token] = true;
+        deps.adapter.deleteRecord(entry.profileId, entry.key, err => {
+          if (version !== this.stopVersion) {
+            delete this.inFlightDeletes[token];
+            return;
+          }
+          if (!hasProfile(entry.profileId)) {
+            delete this.inFlightDeletes[token];
+            next();
+            return;
+          }
+          if (err) {
+            if (version === this.stopVersion) this.scheduleRetry();
+            if (!this.deleteErrorNotified) {
+              this.deleteErrorNotified = true;
+              deps.notify(t('sync.deleteError'));
+            }
+          } else {
+            this.deleteErrorNotified = false;
+            if (deps.deletions.has(entry.profileId, entry.key)) {
+              deps.deletions.remove(entry.profileId, entry.key);
+            }
+          }
+          delete this.inFlightDeletes[token];
+          next();
+        });
+        return;
+      }
+      if (cb) cb();
+    };
+    next();
+  }
+
+  removeActiveRecord(key: string): void {
+    if (typeof key !== 'string' || key.length === 0) return;
+    const deps = this.deps;
+    const profileId = deps.profiles.getActiveId();
+    if (typeof profileId !== 'string' || profileId.length === 0) return;
+    deps.outbox.remove(profileId, key);
+    deps.deletions.add(profileId, key);
+    deps.mirrorFor(profileId).remove(key);
+    this.applyActiveProfileState(profileId);
+    deps.onChange();
+    deps.notify(t('row.removed'));
+    if (isEnabled(deps.getConfig())) this.flushDeletions();
   }
 
   flushOutbox(cb?: () => void, force?: boolean): void {
@@ -255,6 +322,7 @@ export class SyncEngine {
 
   cleanupLocalProfile(id: string): void {
     this.deps.outbox.removeProfile(id);
+    this.deps.deletions.removeProfile(id);
     this.deps.store.remove(KEYS.MIRROR_PREFIX + id);
     deleteTimelineSnapshot(this.deps.store, id);
   }
@@ -292,6 +360,7 @@ export class SyncEngine {
             profileId: activeId,
             mirror,
             outbox: deps.outbox,
+            isDeleting: (profileId: string, key: string) => deps.deletions.has(profileId, key),
             timeline: {
               update(params: TimelineUpdateParams): void {
                 // A response for the old profile must not update the new live Timeline.
@@ -301,6 +370,7 @@ export class SyncEngine {
               },
             },
           });
+          reconcileCloudRecords(records || [], { profileId: activeId, mirror, outbox: deps.outbox });
           mirror.prune(LIMITS.MIRROR_LIMIT);
         }
       } finally {
@@ -346,7 +416,7 @@ export class SyncEngine {
       if (id === null) return;
       self.retryTimerId = null;
       self.clearTimer(id);
-      self.flushOutbox(undefined, true);
+      self.flushDeletions(() => self.flushOutbox(undefined, true));
     }, LIMITS.RETRY_DELAY_MS);
   }
 }
