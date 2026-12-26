@@ -243,7 +243,14 @@ interface InputCall {
 
 export function createHost({ appReady = true }: { appReady?: boolean } = {}) {
   const storage = new Map<string, unknown>();
-  const storageGet = <T = unknown>(key: string, def?: T): T => storage.has(key) ? storage.get(key) as T : def as T;
+  const storageGet = <T = unknown>(key: string, def?: T): T => {
+    if (!storage.has(key)) return def as T;
+    const stored = storage.get(key);
+    // Lampa.Storage.get compares stored values like `value == 'true'`, which
+    // throws on null-prototype objects; mirror that coercion here.
+    if (stored !== null && typeof stored === 'object') void (stored == 'true');
+    return stored as T;
+  };
   const storageSet = (key: string, value: unknown): void => { storage.set(key, value); };
   const ajaxCalls: AjaxOptions[] = [];
   const noty: string[] = [];

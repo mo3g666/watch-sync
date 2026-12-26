@@ -146,8 +146,12 @@ function boot(): void {
       if (Object.keys(previous).length || profiles.getActiveId()) throw new Error('Empty PocketBase profile list is not authoritative');
       return;
     }
-    const next: Record<string, number> = Object.create(null);
-    loaded.forEach(profile => { next[profile.id] = profile.createdAt; });
+    const next: Record<string, number> = {};
+    loaded.forEach(profile => {
+      Object.defineProperty(next, profile.id, {
+        value: profile.createdAt, enumerable: true, writable: true, configurable: true,
+      });
+    });
     Object.keys(previous).forEach(id => {
       if (previous[id] === next[id]) return;
       if (id === profiles.getActiveId()) {
