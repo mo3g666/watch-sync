@@ -1026,6 +1026,21 @@ describe('plugin bundle integration', () => {
     expect(host.ajaxCalls.filter(call => call.type === 'DELETE')).toEqual([]);
   });
 
+  it('accepts a card whose source was rewritten by the Lampa card menu', () => {
+    const host = setup(false);
+    const db = { main: { ...film, source: 'cub' } };
+    host.onAjax = filmDatabase({ main }, db);
+    host.emitApp({ type: 'ready' });
+    const card = currentCard(host);
+    expect(card.source).toBe('cub');
+    // Card.onMenu applies params.object.source before Favorite.toggle.
+    card.source = 'tmdb';
+    removeCard(host, card);
+    expect(db.main).toBeUndefined();
+    expect(host.ajaxCalls.filter(call => call.type === 'DELETE').map(call => call.url))
+      .toEqual([base + '/history/main/tmdb_123.json']);
+  });
+
   it('remounts identical records on profile change and accepts copies only from the live mount', () => {
     const host = setup(false);
     const db = { main: { ...film }, p2: { ...film } };

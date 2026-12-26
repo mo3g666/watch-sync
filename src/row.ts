@@ -171,7 +171,7 @@ export class ContinueRow {
     const own = Object.prototype.hasOwnProperty;
     if (!own.call(data, 'lwsyncCardToken') || typeof data.lwsyncCardToken !== 'string') return null;
     const owned = this.cards[data.lwsyncCardToken];
-    if (!owned || owned.id !== data.id || owned.source !== data.source) return null;
+    if (!owned || owned.id !== data.id) return null;
     const action = owned.action;
     if (this.deps.getProfileId && action.profileId !== this.deps.getProfileId()) return null;
     if (this.deps.getSpace && action.space !== this.deps.getSpace()) return null;
